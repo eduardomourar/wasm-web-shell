@@ -72,13 +72,13 @@ jobs:
           retention-days: 1
 
       - name: Upload wasm components
-        # The wasi-engine build script composes these, so `lint` needs them to compile it.
+        # The wasi-engine build script composes/transpiles all of these (one per
+        # AWS service, plus providers-adapter and coreutils), so `lint` needs
+        # them all to compile it.
         uses: actions/upload-artifact@v7
         with:
           name: wasm-components
-          path: |
-            target/wasm32-wasip2/debug/aws_cli.wasm
-            target/wasm32-wasip2/debug/providers_adapter.wasm
+          path: target/wasm32-wasip2/debug/*.wasm
           if-no-files-found: error
           retention-days: 1
 
@@ -129,7 +129,6 @@ jobs:
         uses: actions-rs-plus/clippy-check@v2
         with:
           args: --all-targets --all-features --no-deps
-          token: ${{ secrets.GITHUB_TOKEN }}
           use-cross: false
 
   # Starts as soon as `build` succeeds and runs the composed components it produced against
