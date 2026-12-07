@@ -27,17 +27,20 @@ help:
 	@echo "  make build-components   - Build all WASM components"
 	@echo "  make build-extension    - Build the Chrome extension with embedded web shell"
 
-# Build components for wasip2 (default target)
+# Build components for wasip2 (default target). One component per AWS
+# service (packages/aws-cli-<service>) plus providers-adapter; aws-cli-common
+# is a plain shared lib, not a component, so it's excluded here.
 build-components:
-	@echo "Building providers-adapter for wasip2..."
-	@${OPTIMIZATION_FLAGS} cargo component build -p providers-adapter --target wasm32-wasip2 --profile "$(CARGO_PROFILE)"
-	@echo "Building aws-cli for wasip2..."
-	@${OPTIMIZATION_FLAGS} cargo component build -p aws-cli --target wasm32-wasip2 --profile "$(CARGO_PROFILE)"
+	@echo "Building all service components for wasip2..."
+	@${OPTIMIZATION_FLAGS} cargo component build --workspace --target wasm32-wasip2 \
+		--exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common \
+		--profile "$(CARGO_PROFILE)"
 
 # Run unit tests on native target
 test-native:
 	@echo "Running unit tests on native target..."
-	@cargo test -p aws-cli --lib --profile "$(CARGO_PROFILE)"
+	@cargo test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests \
+		--lib --profile "$(CARGO_PROFILE)"
 
 # Run unit tests on all targets
 test-unit: test-native
@@ -89,7 +92,7 @@ clean-composed:
 generate-ops:
 	@echo "Generating operation code..."
 	@cargo run --manifest-path tools/generate-ops/Cargo.toml
-	@echo "Done. Review generated files and run: cargo check -p aws-cli --lib"
+	@echo "Done. Review generated files and run: cargo check -p aws-cli-<service> --lib"
 
 # Build the Web Shell
 build-shell:

@@ -1,0 +1,8 @@
+package component:aws-cli-cognito-idp;
+
+world cli {
+    include wasi:cli/command@0.2.12;
+
+    import component:providers-adapter/providers;
+    import wasi:http/outgoing-handler@0.2.12;
+}

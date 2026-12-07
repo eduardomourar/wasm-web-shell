@@ -64,9 +64,79 @@ async fn main() {
     };
 }
 
+/// Every AWS service, each its own component, keyed by the first CLI
+/// argument (e.g. `s3` in `aws s3 ls`). `s3api` shares the `s3` component
+/// (one SDK client). Keep in sync with `SERVICE_COMPONENTS` in `build.rs`.
+const SERVICES: [&str; 29] = [
+    "apigatewayv2",
+    "athena",
+    "cloudfront",
+    "cloudtrail",
+    "cloudwatch",
+    "cognito-idp",
+    "configservice",
+    "dynamodb",
+    "ec2",
+    "ecs",
+    "efs",
+    "eks",
+    "elasticache",
+    "elbv2",
+    "events",
+    "glacier",
+    "iam",
+    "kms",
+    "lambda",
+    "logs",
+    "rds",
+    "redshift",
+    "route53",
+    "s3",
+    "secretsmanager",
+    "sns",
+    "sqs",
+    "ssm",
+    "sts",
+];
+
+const VERSION: &str = "aws-cli-wasm 0.0.1";
+
+/// No single component holds this listing anymore (each service is its own
+/// component), so the top-level `--help`/`--version`/bare-`aws` cases are
+/// handled directly here instead of being delegated to a guest.
+fn print_help() {
+    println!(
+        "A WebAssembly-compiled AWS CLI.\n\n\
+         Usage: aws [OPTIONS] <SERVICE> <SUBCOMMAND>...\n\n\
+         Services:\n  {}, s3api\n\n\
+         Run `aws <service> --help` for that service's subcommands.\n\n\
+         Options:\n  -V, --version  Print version\n  -h, --help     Print help",
+        SERVICES.join(", ")
+    );
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = env::args().collect();
     let wasi_args = [["aws".to_string()].as_slice(), &args[1..]].concat();
+    let service = match args.get(1).map(String::as_str) {
+        None | Some("--help") | Some("-h") | Some("help") => {
+            print_help();
+            return Ok(());
+        }
+        Some("--version") | Some("-V") => {
+            println!("{VERSION}");
+            return Ok(());
+        }
+        Some("s3api") => "s3",
+        Some(other) if SERVICES.contains(&other) => other,
+        other => {
+            anyhow::bail!(
+                "unknown or missing AWS service {other:?}; expected one of: {}, s3api",
+                SERVICES.join(", ")
+            );
+        }
+    };
+    let component_stem = format!("aws_cli_{}_composed.wasm", service.replace('-', "_"));
 
     let table = ResourceTable::new();
     let http = WasiHttpCtx::new();
@@ -126,7 +196,7 @@ async fn run() -> anyhow::Result<()> {
         .join("composed")
         .join("wasm32-wasip2")
         .join(profile)
-        .join("aws_cli_composed.wasm");
+        .join(component_stem);
     let component = Component::from_file(&engine, component_path)?;
 
     let command = Command::instantiate_async(&mut store, &component, &linker).await?;

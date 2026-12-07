@@ -37,8 +37,15 @@ export default {
     new CopyWebpackPlugin({
       patterns: [
         {
-          from: "node_modules/aws-cli-wasm/component/aws.core*.wasm",
-          to: path.resolve(outputDir, "[name][ext]"),
+          // Every service's core wasm is named identically (aws.core*.wasm),
+          // so it must keep its own subdirectory here - index-browser.ts
+          // fetches it as `${service}/aws.core*.wasm`, not bare.
+          from: "node_modules/aws-cli-wasm/component/*/aws.core*.wasm",
+          to: ({ absoluteFilename }) => {
+            const componentDir = path.resolve(dirname, "node_modules/aws-cli-wasm/component");
+            const relative = path.relative(componentDir, absoluteFilename);
+            return path.resolve(outputDir, relative);
+          },
         },
         {
           from: "node_modules/coreutils-wasm/component/coreutils.core*.wasm",

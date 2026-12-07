@@ -155,49 +155,441 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "aws-cli"
+name = "aws-cli-apigatewayv2"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-apigatewayv2",
- "aws-sdk-athena",
- "aws-sdk-cloudfront",
- "aws-sdk-cloudtrail",
- "aws-sdk-cloudwatch",
- "aws-sdk-cloudwatchlogs",
- "aws-sdk-cognitoidentityprovider",
- "aws-sdk-config",
- "aws-sdk-dynamodb",
- "aws-sdk-ebs",
- "aws-sdk-ec2",
- "aws-sdk-ecs",
- "aws-sdk-efs",
- "aws-sdk-eks",
- "aws-sdk-elasticache",
- "aws-sdk-elasticloadbalancingv2",
- "aws-sdk-eventbridge",
- "aws-sdk-glacier",
- "aws-sdk-iam",
- "aws-sdk-kms",
- "aws-sdk-lambda",
- "aws-sdk-rds",
- "aws-sdk-redshift",
- "aws-sdk-route53",
- "aws-sdk-s3",
- "aws-sdk-secretsmanager",
- "aws-sdk-sns",
- "aws-sdk-sqs",
- "aws-sdk-ssm",
- "aws-sdk-sts",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "aws-smithy-wasm",
- "bytes",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-athena"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-athena",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-cloudfront"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudfront",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-cloudtrail"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudtrail",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-cloudwatch"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudwatch",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-cognito-idp"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cognitoidentityprovider",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-common"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-credential-types",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "aws-cli-configservice"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-config",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-dynamodb"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-dynamodb",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-ec2"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ec2",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-ecs"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ecs",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-efs"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-efs",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-eks"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-eks",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-elasticache"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-elasticache",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-elbv2"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-elasticloadbalancingv2",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-events"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-eventbridge",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-glacier"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-glacier",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-iam"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-iam",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
  "clap",
  "http 1.5.0",
  "serde_json",
@@ -211,6 +603,306 @@ dependencies = [
 [[package]]
 name = "aws-cli-integration-tests"
 version = "0.0.1"
+
+[[package]]
+name = "aws-cli-kms"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-kms",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-lambda"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-lambda",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-logs"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudwatchlogs",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-rds"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-rds",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-redshift"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-redshift",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-route53"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-route53",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-s3"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-secretsmanager"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-secretsmanager",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-sns"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sns",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-sqs"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sqs",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-ssm"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ssm",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-sts"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sts",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
 
 [[package]]
 name = "aws-config"
@@ -494,31 +1186,6 @@ dependencies = [
  "regex-lite",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "aws-sdk-ebs"
-version = "1.122.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af7ed455d703e7a280f51f5d7fa5a02fe0c01ff6666eaf7c5417fc90baaea13b"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-sigv4",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand 2.5.0",
- "http 1.5.0",
- "regex-lite",
- "tracing",
 ]
 
 [[package]]
