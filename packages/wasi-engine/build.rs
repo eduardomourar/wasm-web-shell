@@ -1,5 +1,9 @@
 use js_component_bindgen::{AsyncMode, InstantiationMode, TranspileOpts, transpile};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
 
 const BASE_WASI_IMPORTS: [&str; 23] = [
@@ -28,48 +32,85 @@ const BASE_WASI_IMPORTS: [&str; 23] = [
     "wasi:io/streams#[method]output-stream.blocking-splice",
 ];
 
+/// One component per AWS service. Each gets composed with `providers-adapter`
+/// for native/wasmtime use and transpiled to its own directory for lazy
+/// loading in the browser.
+struct ServiceComponent {
+    /// Cargo package name; the compiled artifact is this with `-` -> `_`.
+    crate_name: &'static str,
+    /// Subdirectory under `www/aws-cli/component/` for the browser transpile.
+    browser_subdir: &'static str,
+}
+
+macro_rules! service {
+    ($suffix:literal) => {
+        ServiceComponent {
+            crate_name: concat!("aws-cli-", $suffix),
+            browser_subdir: $suffix,
+        }
+    };
+}
+
+const SERVICE_COMPONENTS: [ServiceComponent; 29] = [
+    service!("apigatewayv2"),
+    service!("athena"),
+    service!("cloudfront"),
+    service!("cloudtrail"),
+    service!("cloudwatch"),
+    service!("cognito-idp"),
+    service!("configservice"),
+    service!("dynamodb"),
+    service!("ec2"),
+    service!("ecs"),
+    service!("efs"),
+    service!("eks"),
+    service!("elasticache"),
+    service!("elbv2"),
+    service!("events"),
+    service!("glacier"),
+    service!("iam"),
+    service!("kms"),
+    service!("lambda"),
+    service!("logs"),
+    service!("rds"),
+    service!("redshift"),
+    service!("route53"),
+    service!("s3"),
+    service!("secretsmanager"),
+    service!("sns"),
+    service!("sqs"),
+    service!("ssm"),
+    service!("sts"),
+];
+
 fn is_running_in_github_actions() -> bool {
     std::env::var("GITHUB_ACTIONS").is_ok_and(|val| val == "true")
 }
 
-fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_PROFILE");
-
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
-        });
-    let profile = if option_env!("CARGO_PROFILE").is_none() {
-        "debug"
-    } else {
-        "release"
-    };
-
+/// Compose `providers-adapter` into `target_path`, satisfying its
+/// `component:providers-adapter/providers` import, for native/wasmtime
+/// execution.
+fn compose_with_providers(adapter_path: &Path, target_path: &Path, composed_path: &Path) {
     let mut graph = CompositionGraph::new();
 
-    let adapter_path = target_dir
-        .join("wasm32-wasip2")
-        .join(profile)
-        .join("providers_adapter.wasm");
     let package =
-        Package::from_file("providers-adapter", None, &adapter_path, graph.types_mut()).unwrap();
+        Package::from_file("providers-adapter", None, adapter_path, graph.types_mut()).unwrap();
     let adapter_pkg = graph.register_package(package).unwrap();
-    let target_path = target_dir
-        .join("wasm32-wasip2")
-        .join(profile)
-        .join("aws_cli.wasm");
-    let package = Package::from_file("aws-cli", None, &target_path, graph.types_mut()).unwrap();
+    let package = Package::from_file("target", None, target_path, graph.types_mut()).unwrap();
     let target_pkg = graph.register_package(package).unwrap();
 
     let adapter = graph.instantiate(adapter_pkg);
     let target = graph.instantiate(target_pkg);
 
     let providers_export = graph
-        .alias_instance_export(adapter, "component:aws-cli/providers")
+        .alias_instance_export(adapter, "component:providers-adapter/providers")
         .unwrap();
     graph
-        .set_instantiation_argument(target, "component:aws-cli/providers", providers_export)
+        .set_instantiation_argument(
+            target,
+            "component:providers-adapter/providers",
+            providers_export,
+        )
         .unwrap();
 
     let run_export = graph
@@ -78,23 +119,18 @@ fn main() {
     graph.export(run_export, "wasi:cli/run@0.2.12").unwrap();
 
     let composed = graph.encode(EncodeOptions::default()).unwrap();
-    let composed_path = target_dir
-        .join("composed")
-        .join("wasm32-wasip2")
-        .join(profile)
-        .join("aws_cli_composed.wasm");
     fs::create_dir_all(composed_path.parent().unwrap()).unwrap();
     fs::write(composed_path, &composed).unwrap();
+}
 
+/// Transpile a component to JS/TS for the browser, satisfying
+/// `component:providers-adapter/providers` imports externally (the caller
+/// passes them in via `initialize()`'s import object instead of a composed
+/// adapter).
+fn transpile_for_browser(target_path: &Path, output_dir: &Path, profile: &str) {
     let mut imports = BASE_WASI_IMPORTS.map(|f| f.to_string()).to_vec();
-    imports.insert(
-        imports.len(),
-        "component:aws-cli/providers#provide-credentials".to_string(),
-    );
-    imports.insert(
-        imports.len(),
-        "component:aws-cli/providers#provide-region".to_string(),
-    );
+    imports.push("component:providers-adapter/providers#provide-credentials".to_string());
+    imports.push("component:providers-adapter/providers#provide-region".to_string());
 
     let opts = TranspileOpts {
         name: "aws".to_string(),
@@ -113,18 +149,59 @@ fn main() {
         ..TranspileOpts::default()
     };
 
-    let component = fs::read(&target_path).unwrap();
+    let component = fs::read(target_path).unwrap();
     let transpiled = transpile(&component, opts)
         .map_err(|e| format!("{:?}", e))
         .unwrap();
 
     for (filename, contents) in transpiled.files.iter() {
-        let outfile = PathBuf::from("../../www/aws-cli/component").join(filename);
+        let outfile = output_dir.join(filename);
         fs::create_dir_all(outfile.parent().unwrap()).unwrap();
         let mut file = fs::File::create(outfile).unwrap();
         file.write_all(contents).unwrap();
     }
-    println!("cargo:rerun-if-changed={:?}", target_path);
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_PROFILE");
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let target_dir = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+        });
+    let profile = if option_env!("CARGO_PROFILE").is_none() {
+        "debug"
+    } else {
+        "release"
+    };
+
+    let adapter_path = target_dir
+        .join("wasm32-wasip2")
+        .join(profile)
+        .join("providers_adapter.wasm");
+    println!("cargo:rerun-if-changed={:?}", adapter_path);
+
+    for svc in SERVICE_COMPONENTS {
+        let wasm_stem = svc.crate_name.replace('-', "_");
+        let target_path = target_dir
+            .join("wasm32-wasip2")
+            .join(profile)
+            .join(format!("{wasm_stem}.wasm"));
+        let composed_path = target_dir
+            .join("composed")
+            .join("wasm32-wasip2")
+            .join(profile)
+            .join(format!("{wasm_stem}_composed.wasm"));
+
+        compose_with_providers(&adapter_path, &target_path, &composed_path);
+
+        let browser_out = PathBuf::from("../../www/aws-cli/component").join(svc.browser_subdir);
+        transpile_for_browser(&target_path, &browser_out, profile);
+
+        println!("cargo:rerun-if-changed={:?}", target_path);
+    }
 
     let target_path = target_dir
         .join("wasm32-wasip2")
@@ -165,7 +242,4 @@ fn main() {
         file.write_all(contents).unwrap();
     }
     println!("cargo:rerun-if-changed={:?}", target_path);
-
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={:?}", adapter_path);
 }

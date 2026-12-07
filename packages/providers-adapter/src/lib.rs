@@ -2,7 +2,7 @@
 #[rustfmt::skip]
 mod bindings;
 
-use bindings::exports::component::aws_cli::providers::{
+use bindings::exports::component::providers_adapter::providers::{
     Credentials, CredentialsError, Guest, Region,
 };
 use bindings::wasi::cli::environment;

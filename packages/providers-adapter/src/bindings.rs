@@ -201,7 +201,7 @@ pub mod wasi {
 #[allow(dead_code, clippy::all)]
 pub mod exports {
     pub mod component {
-        pub mod aws_cli {
+        pub mod providers_adapter {
             #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
             pub mod providers {
                 #[used]
@@ -563,31 +563,32 @@ pub mod exports {
                     fn provide_region(region: Option<Region>) -> Option<Region>;
                 }
                 #[doc(hidden)]
-                macro_rules! __export_component_aws_cli_providers_cabi {
+                macro_rules! __export_component_providers_adapter_providers_cabi {
                     ($ty:ident with_types_in $($path_to_types:tt)*) => {
                         const _ : () = { #[unsafe (export_name =
-                        "component:aws-cli/providers#provide-credentials")] unsafe extern
-                        "C" fn export_provide_credentials(arg0 : i32, arg1 : * mut u8,
-                        arg2 : usize,) -> * mut u8 { unsafe { $($path_to_types)*::
-                        _export_provide_credentials_cabi::<$ty > (arg0, arg1, arg2) } }
-                        #[unsafe (export_name =
-                        "cabi_post_component:aws-cli/providers#provide-credentials")]
+                        "component:providers-adapter/providers#provide-credentials")]
+                        unsafe extern "C" fn export_provide_credentials(arg0 : i32, arg1
+                        : * mut u8, arg2 : usize,) -> * mut u8 { unsafe {
+                        $($path_to_types)*:: _export_provide_credentials_cabi::<$ty >
+                        (arg0, arg1, arg2) } } #[unsafe (export_name =
+                        "cabi_post_component:providers-adapter/providers#provide-credentials")]
                         unsafe extern "C" fn _post_return_provide_credentials(arg0 : *
                         mut u8,) { unsafe { $($path_to_types)*::
                         __post_return_provide_credentials::<$ty > (arg0) } } #[unsafe
-                        (export_name = "component:aws-cli/providers#provide-region")]
-                        unsafe extern "C" fn export_provide_region(arg0 : i32, arg1 : *
-                        mut u8, arg2 : usize,) -> * mut u8 { unsafe {
-                        $($path_to_types)*:: _export_provide_region_cabi::<$ty > (arg0,
-                        arg1, arg2) } } #[unsafe (export_name =
-                        "cabi_post_component:aws-cli/providers#provide-region")] unsafe
-                        extern "C" fn _post_return_provide_region(arg0 : * mut u8,) {
-                        unsafe { $($path_to_types)*:: __post_return_provide_region::<$ty
-                        > (arg0) } } };
+                        (export_name =
+                        "component:providers-adapter/providers#provide-region")] unsafe
+                        extern "C" fn export_provide_region(arg0 : i32, arg1 : * mut u8,
+                        arg2 : usize,) -> * mut u8 { unsafe { $($path_to_types)*::
+                        _export_provide_region_cabi::<$ty > (arg0, arg1, arg2) } }
+                        #[unsafe (export_name =
+                        "cabi_post_component:providers-adapter/providers#provide-region")]
+                        unsafe extern "C" fn _post_return_provide_region(arg0 : * mut
+                        u8,) { unsafe { $($path_to_types)*::
+                        __post_return_provide_region::<$ty > (arg0) } } };
                     };
                 }
                 #[doc(hidden)]
-                pub(crate) use __export_component_aws_cli_providers_cabi;
+                pub(crate) use __export_component_providers_adapter_providers_cabi;
                 #[repr(align(8))]
                 struct _RetArea(
                     [::core::mem::MaybeUninit<
@@ -682,8 +683,9 @@ macro_rules! __export_adapter_impl {
     };
     ($ty:ident with_types_in $($path_to_types_root:tt)*) => {
         $($path_to_types_root)*::
-        exports::component::aws_cli::providers::__export_component_aws_cli_providers_cabi!($ty
-        with_types_in $($path_to_types_root)*:: exports::component::aws_cli::providers);
+        exports::component::providers_adapter::providers::__export_component_providers_adapter_providers_cabi!($ty
+        with_types_in $($path_to_types_root)*::
+        exports::component::providers_adapter::providers);
     };
 }
 #[doc(inline)]
@@ -694,8 +696,8 @@ pub(crate) use __export_adapter_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 675] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa5\x04\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 685] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xaf\x04\x01A\x02\x01\
 A\x04\x01B\x0a\x01o\x02ss\x01p\0\x01@\0\0\x01\x04\0\x0fget-environment\x01\x02\x01\
 ps\x01@\0\0\x03\x04\0\x0dget-arguments\x01\x04\x01ks\x01@\0\0\x05\x04\0\x0biniti\
 al-cwd\x01\x06\x03\0\x1bwasi:cli/environment@0.2.12\x05\0\x01B\x10\x01ks\x01kw\x01\
@@ -705,10 +707,10 @@ r\x01\x0aaccount-id\0\x04\0\x0bcredentials\x03\0\x02\x01r\x01\x08durationw\x04\0
 ut\x01\x05\0\x15invalid-configuration\0\0\x0eprovider-error\0\0\x09unhandled\0\0\
 \x04\0\x11credentials-error\x03\0\x06\x01s\x04\0\x06region\x03\0\x08\x01j\x01\x03\
 \x01\x07\x01@\x01\x0aservice-id\0\0\x0a\x04\0\x13provide-credentials\x01\x0b\x01\
-k\x09\x01@\x01\x06region\x0c\0\x0c\x04\0\x0eprovide-region\x01\x0d\x04\0\x1bcomp\
-onent:aws-cli/providers\x05\x01\x04\0#component:providers-adapter/adapter\x04\0\x0b\
-\x0d\x01\0\x07adapter\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-com\
-ponent\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+k\x09\x01@\x01\x06region\x0c\0\x0c\x04\0\x0eprovide-region\x01\x0d\x04\0%compone\
+nt:providers-adapter/providers\x05\x01\x04\0#component:providers-adapter/adapter\
+\x04\0\x0b\x0d\x01\0\x07adapter\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0d\
+wit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

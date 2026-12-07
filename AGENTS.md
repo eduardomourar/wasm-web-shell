@@ -23,10 +23,10 @@ This is a WebAssembly-based web shell that runs AWS CLI commands directly in the
 cargo build
 
 # Build only WASM components (excluding wasi-engine)
-cargo component build --workspace --exclude wasi-engine --exclude aws-cli-integration-tests
+cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
 
 # Run tests for WASM components
-cargo component test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
 
 # Run the wasi-engine locally (native wasmtime execution)
 cd packages/wasi-engine
@@ -57,48 +57,100 @@ npm run build
 
 ### Rust Workspace
 
-- **`packages/aws-cli/`**: Main AWS CLI implementation
-  - Compiled to WASM component targeting `wasm32-wasip2`
-  - Uses AWS SDK for Rust (S3, SSM, STS services currently implemented)
-  - Entry point: `src/main.rs` with `#[wstd::main]` for WASI async runtime
-  - Command structure: `src/commands.rs` using clap for CLI parsing
-  - Service implementations in `src/s3/`, `src/ssm/`, `src/sts/`
-  - Config: `.cargo/config.toml` sets default target to `wasm32-wasip2`
+- **Per-service components** (`packages/aws-cli-<service>/`, 29 crates, e.g.
+  `aws-cli-s3`, `aws-cli-sts`, `aws-cli-ec2`, ...): one `wasm32-wasip2`
+  component per AWS service, so the browser only fetches/instantiates the
+  component for the service actually invoked (there's no "aws-cli" monolith
+  — every service already has its own crate). Each:
+  - Compiled to its own WASM component targeting `wasm32-wasip2`
+  - Depends only on its own `aws-sdk-<service>` crate + `aws-cli-common`
+  - Entry point: `src/lib.rs` implementing `wasi:cli/run`
+  - Command structure: `src/commands.rs` using clap for CLI parsing (one
+    top-level `Commands` variant for this service, same argv shape as
+    `aws <service> <subcommand> ...`)
+  - Has its own `wit/world.wit` importing `component:providers-adapter/providers`
+    via a path dependency on `packages/providers-adapter/wit`
+  - `aws-cli-s3` covers both the `s3` and `s3api` top-level commands (they
+    share one SDK client)
+  - To add a brand-new service: copy the shape of an existing crate
+    (`aws-cli-sts` is a good minimal example), register it in
+    `packages/wasi-engine/build.rs`'s `SERVICE_COMPONENTS`,
+    `packages/wasi-engine/src/main.rs`'s `SERVICES`, and
+    `www/aws-cli/src/index-browser.ts`'s `loadComponentModule` switch
+
+- **`packages/aws-cli-common/`**: Plain (non-component) Rust lib shared by
+  every per-service crate — `BaseOpts`, logger init, and a `build_config`
+  helper. Not dynamically linked: statically compiled into each component,
+  since the duplication is tiny next to the AWS SDK code each one links in.
+  Exposes a `test-utils` Cargo feature with shared test helpers
+  (`TestConfigBuilder`, HTTP replay mocks) for use from each crate's
+  `[dev-dependencies]`.
+
+- **`packages/providers-adapter/`**: The one piece of logic that's actually
+  shared via the component model rather than statically linked — defines
+  and exports the `providers` interface (`component:providers-adapter/providers`:
+  `provide-credentials`/`provide-region`) that every per-service component
+  imports. For native/wasmtime use it's composed directly into each service
+  component (see `build.rs`); in the browser the same import is satisfied
+  externally by passing a `providers` object into `initialize()`
+  (`www/aws-cli/src/index-browser.ts`).
 
 - **`packages/wasi-engine/`**: Native wasmtime runner for testing
-  - Loads and executes WASM components via wasmtime
-  - **Critical**: `build.rs` transpiles WASM to JavaScript bindings using `js-component-bindgen`
-  - Generated JS/TS bindings output to `www/aws-cli/component/`
-  - This is how the WASM component becomes usable in the browser
+  - Loads and executes WASM components via wasmtime, picking which composed
+    component to load based on the first CLI argument (the service token,
+    e.g. `s3`) — see `SERVICES` in `src/main.rs`
+  - **Critical**: `build.rs` composes each service component with
+    `providers-adapter` (native) and transpiles each to JavaScript bindings
+    (browser) using `js-component-bindgen`, looping over `SERVICE_COMPONENTS`
+  - Generated JS/TS bindings output to `www/aws-cli/component/<service>/`
+    for each service
+  - This is how the WASM components become usable in the browser
 
 ### Web Application (`www/`)
 
 - **Main entry**: `src/index.tsx` - React application with xterm.js integration
 - **Terminal UI**: `src/web-shell.ts` - integrates wasm-terminal with WASM execution
-- **AWS Commands**: `src/aws-command.ts` - bridges terminal to WASM component
+- **AWS Commands**: `src/aws-command.ts` - bridges terminal to WASM component,
+  passing the invoked service token (e.g. `s3`) through so only the matching
+  component is fetched/instantiated
 - **Filesystem**: `src/wasi-filesystem.ts` - WASI filesystem implementation using native-file-system-adapter
 - **Terminal Package**: `wasm-terminal/` - Local TypeScript terminal addon
   - `src/index.ts` - Main WasmTerminal class (WASI Preview2 focus)
   - `src/LineBuffer.ts` - Line buffering for stdout/stderr
   - `src/History.ts` - Command history management
   - **Key Fix**: Resolved circular dependency causing stack overflow
-- **Component Package**: `aws-cli/` - npm package wrapping WASM component
-  - `component/` - auto-generated JS bindings from `wasi-engine/build.rs`
-  - `src/index-browser.ts` - browser-specific initialization (TypeScript)
+- **Component Package**: `aws-cli/` - npm package wrapping WASM component(s)
+  - `component/<service>/` - auto-generated JS bindings per service, from
+    `wasi-engine/build.rs`
+  - `src/index-browser.ts` - browser-specific initialization (TypeScript);
+    `initialize(service, providers, config)` dynamically imports the
+    component module matching `service` (see `loadComponentModule`)
   - `src/index.ts` - Node.js compatibility (TypeScript)
 
 ## Development Workflow
 
-### Adding New AWS Service Commands
+### Adding a New AWS Service
 
-1. Add AWS SDK dependency to `packages/aws-cli/Cargo.toml`
-2. Create service module in `packages/aws-cli/src/<service>/`
-3. Define command struct with clap attributes
-4. Add command to enum in `src/commands.rs`
-5. Implement service logic using AWS SDK
-6. Add tests with `#[wstd::test]` attribute
-7. Build WASM: `cargo component build -p aws-cli`
-8. Build transpiler: `cd packages/wasi-engine && cargo build` (triggers `build.rs`)
+Each service is its own crate/component (`packages/aws-cli-<service>/`) —
+there's no shared monolith to add into.
+
+1. Create `packages/aws-cli-<service>/`, mirroring an existing crate (e.g.
+   `aws-cli-sts` for a single-client service, `aws-cli-s3` if two top-level
+   commands share one SDK client): `Cargo.toml` (own `aws-sdk-<service>` +
+   `aws-cli-common` deps, `[package.metadata.component]`), `wit/world.wit`
+   (imports `component:providers-adapter/providers`), `src/lib.rs`,
+   `src/config.rs` (copy verbatim — it's generic), `src/test_utils.rs`
+   (`pub use aws_cli_common::test_utils::*;`), `src/commands.rs`.
+2. Define command structs with clap attributes, add them to the service's
+   subcommand enum in `src/commands.rs`
+3. Implement service logic using the AWS SDK
+4. Add tests with `#[wstd::test]` attribute
+5. Register the crate in: workspace `Cargo.toml` (covered automatically by
+   the `packages/*` glob), `packages/wasi-engine/build.rs`'s
+   `SERVICE_COMPONENTS`, `packages/wasi-engine/src/main.rs`'s `SERVICES`,
+   and `www/aws-cli/src/index-browser.ts`'s `loadComponentModule` switch
+6. Build WASM: `cargo component build -p aws-cli-<service> --target wasm32-wasip2`
+7. Build transpiler: `cd packages/wasi-engine && cargo build` (triggers `build.rs`)
 
 ### Testing WASM Components
 
@@ -106,14 +158,14 @@ Tests use `#[wstd::test]` attribute (not standard `#[tokio::test]`) for WASI com
 
 ```bash
 # Run all component tests
-cargo component test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
 
 # Run with verbose logging
 RUST_LOG=trace RUST_BACKTRACE=1 WASMTIME_BACKTRACE_DETAILS=1 \
-  cargo component test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests
+  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
 
 # Run a specific test
-cargo component test -p aws-cli -- default_config
+cargo component test -p aws-cli-sts -- default_config
 ```
 
 The test runner is configured in `.cargo/config.toml` to use wasmtime with WASI CLI and HTTP support enabled.
@@ -122,9 +174,11 @@ The test runner is configured in `.cargo/config.toml` to use wasmtime with WASI 
 
 The **critical build dependency** is `packages/wasi-engine/build.rs`:
 
-- Reads the compiled `aws-cli.wasm` from `target/wasm32-wasip2/{profile}/`
-- Transpiles it to JavaScript using `js-component-bindgen`
-- Outputs TypeScript definitions and JS modules to `www/aws-cli/component/`
+- Reads each service's compiled `aws_cli_<service>.wasm` from
+  `target/wasm32-wasip2/{profile}/` (see `SERVICE_COMPONENTS`)
+- Transpiles each to JavaScript using `js-component-bindgen`
+- Outputs TypeScript definitions and JS modules to
+  `www/aws-cli/component/<service>/`
 - This must run after `cargo component build` for browser integration
 
 Build profile detection: `debug` vs `release` based on `cfg!(debug_assertions)`.
@@ -275,7 +329,7 @@ Unable to find WASI component for command X
 
 ### Size Optimization
 
-Release profile for `aws-cli` uses:
+Release profile for every service component (`.cargo/config.toml`'s wasm32 rustflags) uses:
 
 - `opt-level = "s"` (optimize for size)
 - `codegen-units = 1`

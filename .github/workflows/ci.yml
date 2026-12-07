@@ -57,16 +57,17 @@ jobs:
           cargo bin --install
       - name: Build
         run: |
-          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 --workspace --exclude wasi-engine --exclude aws-cli-integration-tests
+          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 --workspace --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
           cargo build -p wasi-engine
       - name: Upload build outputs
         # Lets the jobs that depend on `build` run the CLI without rebuilding it.
+        # Each AWS service is its own composed component, so ship the whole directory.
         uses: actions/upload-artifact@v7
         with:
           name: wasi-engine
           path: |
             target/debug/wasi-engine
-            target/composed/wasm32-wasip2/debug/aws_cli_composed.wasm
+            target/composed/wasm32-wasip2/debug/*_composed.wasm
           if-no-files-found: error
           retention-days: 1
 
@@ -131,9 +132,10 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           use-cross: false
 
-  # Starts as soon as `build` succeeds and runs the composed component it produced against
+  # Starts as soon as `build` succeeds and runs the composed components it produced against
   # the AWS emulator. aws-cli-integration-tests has no dependencies and shells out to the
-  # wasi-engine binary, so this job never compiles aws-cli or its aws-sdk-* dependency tree.
+  # wasi-engine binary, so this job never compiles any aws-cli-* crate or its aws-sdk-*
+  # dependency tree.
   integration-tests:
     needs: build
     runs-on: ubuntu-latest
@@ -163,9 +165,9 @@ jobs:
           cargo test -p aws-cli-integration-tests
 
   # Starts as soon as `build` succeeds, in parallel with `lint` and `integration-tests`.
-  # aws-cli's unit tests use tokio's real (non-wasm) runtime via #[tokio::test], so they
-  # compile the full aws-sdk-* dependency tree for the host target. That compile is kept in
-  # its own cache so that `build` stays short.
+  # Each aws-cli-* crate's unit tests use tokio's real (non-wasm) runtime via #[tokio::test],
+  # so together they compile the full aws-sdk-* dependency tree for the host target. That
+  # compile is kept in its own cache so that `build` stays short.
   unit-tests:
     needs: build
     runs-on: ubuntu-latest
@@ -214,7 +216,7 @@ jobs:
       - name: Run unit tests
         run: |
           export RUST_TEST_NOCAPTURE=1
-          cargo test -p aws-cli --lib
+          cargo test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests --lib
           cargo test -p simple-http-proxy --target wasm32-wasip2
 
   # Runs in parallel with the `build` job (no `needs:`, so both start

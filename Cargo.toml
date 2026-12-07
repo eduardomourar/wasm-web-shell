@@ -1,11 +1,5 @@
 [workspace]
-members = [
-    "packages/aws-cli",
-    "packages/aws-cli-integration-tests",
-    "packages/providers-adapter",
-    "packages/simple-http-proxy",
-    "packages/wasi-engine",
-]
+members = ["packages/*"]
 exclude = ["tools/generate-ops"]
 resolver = "3"
 
@@ -18,7 +12,6 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = { version = "1.0" }
-bytes = { version = "1.5" }
 tokio = { version = "1.52", default-features = false }
 wasmtime = { version = "51" }
 wasmtime-wasi = { version = "51" }
