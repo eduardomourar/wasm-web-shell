@@ -1,1 +1,1 @@
-pub use aws_cli_common::test_utils::*;
+pub use common_aws_cli::test_utils::*;

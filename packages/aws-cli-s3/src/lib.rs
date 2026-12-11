@@ -16,7 +16,7 @@ struct Component;
 
 impl Guest for Component {
     fn run() -> std::result::Result<(), ()> {
-        aws_cli_common::logger::init();
+        common_aws_cli::logger::init();
         std::panic::set_hook(Box::new(move |panic_info| {
             eprintln!("Internal unhandled panic:\n{:?}!", panic_info);
             std::process::exit(1);

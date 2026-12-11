@@ -10,7 +10,7 @@ else
     OPTIMIZATION_FLAGS := CARGO_PROFILE_DEV_LTO=thin
 endif
 
-EMULATOR_IMAGE ?= ghcr.io/xsavikx/aws-emulator:latest
+EMULATOR_IMAGE ?= ghcr.io/terraconstructs/aws-emulator:latest
 EMULATOR_PORT ?= 9297
 EMULATOR_NAME ?= wws-aws-emulator
 EMULATOR_DIR := $(HOME)/.aws/emulator/$(EMULATOR_PORT)
@@ -28,18 +28,18 @@ help:
 	@echo "  make build-extension    - Build the Chrome extension with embedded web shell"
 
 # Build components for wasip2 (default target). One component per AWS
-# service (packages/aws-cli-<service>) plus providers-adapter; aws-cli-common
+# service (packages/aws-cli-<service>) plus providers-adapter; common-aws-cli
 # is a plain shared lib, not a component, so it's excluded here.
 build-components:
 	@echo "Building all service components for wasip2..."
 	@${OPTIMIZATION_FLAGS} cargo component build --workspace --target wasm32-wasip2 \
-		--exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common \
+		--exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli \
 		--profile "$(CARGO_PROFILE)"
 
 # Run unit tests on native target
 test-native:
 	@echo "Running unit tests on native target..."
-	@cargo test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests \
+	@cargo test --workspace --exclude wasi-engine --exclude integration-tests-aws-cli \
 		--lib --profile "$(CARGO_PROFILE)"
 
 # Run unit tests on all targets
@@ -52,7 +52,7 @@ build-wasi-engine: build-components
 	@echo "Building wasi-engine..."
 	@CARGO_PROFILE="$(CARGO_PROFILE)" cargo build -p wasi-engine
 
-# Start the AWS emulator (https://xsavikx.github.io/aws-emulator-docker/) and wait until it is healthy
+# Start the AWS emulator (https://docs.aws.amazon.com/emulator/) and wait until it is healthy
 emulator-up:
 	@docker rm -f $(EMULATOR_NAME) >/dev/null 2>&1 || true
 	@mkdir -p "$(HOME)/.aws/emulator"
@@ -78,7 +78,7 @@ test-integration: build-wasi-engine emulator-up
 	AWS_CA_BUNDLE=$(EMULATOR_DIR)/ca.pem \
 	AWS_SHARED_CREDENTIALS_FILE=$(EMULATOR_DIR)/emulator_credentials \
 	AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 \
-	cargo test -p aws-cli-integration-tests; \
+	cargo test -p integration-tests-aws-cli; \
 	status=$$?; $(MAKE) --no-print-directory emulator-down; exit $$status
 # Run all tests (native unit + emulator integration)
 test: test-unit test-integration

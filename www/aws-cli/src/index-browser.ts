@@ -9,15 +9,23 @@ type Instantiate = typeof instantiate;
 // the one matching the invoked service. s3api shares the s3 component (one
 // SDK client). Keep in sync with SERVICES in wasi-engine/src/main.rs.
 const SERVICES = new Set([
+  "acm",
+  "apigateway",
   "apigatewayv2",
+  "appconfig",
+  "application-autoscaling",
   "athena",
+  "cloudformation",
   "cloudfront",
   "cloudtrail",
   "cloudwatch",
+  "codebuild",
   "cognito-idp",
   "configservice",
+  "dsql",
   "dynamodb",
   "ec2",
+  "ecr",
   "ecs",
   "efs",
   "eks",
@@ -26,17 +34,24 @@ const SERVICES = new Set([
   "events",
   "glacier",
   "iam",
+  "kinesis",
   "kms",
   "lambda",
   "logs",
+  "opensearch",
+  "payment-cryptography",
   "rds",
   "redshift",
   "route53",
   "s3",
+  "sagemaker",
+  "scheduler",
   "secretsmanager",
+  "ses",
   "sns",
   "sqs",
   "ssm",
+  "stepfunctions",
   "sts",
 ]);
 
@@ -69,24 +84,40 @@ const resolveComponentDir = (service: string | undefined): string => {
 // correctly, so this can't be a single computed template literal.
 const loadComponentModule = (dir: string): Promise<{ instantiate: Instantiate }> => {
   switch (dir) {
+    case "acm":
+      return import("../component/acm/aws.js");
+    case "apigateway":
+      return import("../component/apigateway/aws.js");
     case "apigatewayv2":
       return import("../component/apigatewayv2/aws.js");
+    case "appconfig":
+      return import("../component/appconfig/aws.js");
+    case "application-autoscaling":
+      return import("../component/application-autoscaling/aws.js");
     case "athena":
       return import("../component/athena/aws.js");
+    case "cloudformation":
+      return import("../component/cloudformation/aws.js");
     case "cloudfront":
       return import("../component/cloudfront/aws.js");
     case "cloudtrail":
       return import("../component/cloudtrail/aws.js");
     case "cloudwatch":
       return import("../component/cloudwatch/aws.js");
+    case "codebuild":
+      return import("../component/codebuild/aws.js");
     case "cognito-idp":
       return import("../component/cognito-idp/aws.js");
     case "configservice":
       return import("../component/configservice/aws.js");
+    case "dsql":
+      return import("../component/dsql/aws.js");
     case "dynamodb":
       return import("../component/dynamodb/aws.js");
     case "ec2":
       return import("../component/ec2/aws.js");
+    case "ecr":
+      return import("../component/ecr/aws.js");
     case "ecs":
       return import("../component/ecs/aws.js");
     case "efs":
@@ -103,12 +134,18 @@ const loadComponentModule = (dir: string): Promise<{ instantiate: Instantiate }>
       return import("../component/glacier/aws.js");
     case "iam":
       return import("../component/iam/aws.js");
+    case "kinesis":
+      return import("../component/kinesis/aws.js");
     case "kms":
       return import("../component/kms/aws.js");
     case "lambda":
       return import("../component/lambda/aws.js");
     case "logs":
       return import("../component/logs/aws.js");
+    case "opensearch":
+      return import("../component/opensearch/aws.js");
+    case "payment-cryptography":
+      return import("../component/payment-cryptography/aws.js");
     case "rds":
       return import("../component/rds/aws.js");
     case "redshift":
@@ -117,14 +154,22 @@ const loadComponentModule = (dir: string): Promise<{ instantiate: Instantiate }>
       return import("../component/route53/aws.js");
     case "s3":
       return import("../component/s3/aws.js");
+    case "sagemaker":
+      return import("../component/sagemaker/aws.js");
+    case "scheduler":
+      return import("../component/scheduler/aws.js");
     case "secretsmanager":
       return import("../component/secretsmanager/aws.js");
+    case "ses":
+      return import("../component/ses/aws.js");
     case "sns":
       return import("../component/sns/aws.js");
     case "sqs":
       return import("../component/sqs/aws.js");
     case "ssm":
       return import("../component/ssm/aws.js");
+    case "stepfunctions":
+      return import("../component/stepfunctions/aws.js");
     case "sts":
       return import("../component/sts/aws.js");
     default:

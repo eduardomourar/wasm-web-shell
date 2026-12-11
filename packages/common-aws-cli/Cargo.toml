@@ -1,0 +1,48 @@
+[package]
+name = "common-aws-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+aws-config = { version = "1", default-features = false, features = [
+    "behavior-version-latest",
+] }
+aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
+aws-smithy-wasm = "0.2"
+clap = { version = "4", features = ["derive"] }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+aws-smithy-async = { version = "1", default-features = false, features = [
+    "rt-tokio",
+], optional = true }
+aws-smithy-http-client = { version = "1", features = [
+    "test-util",
+], optional = true }
+aws-smithy-runtime = { version = "1", features = ["client"], optional = true }
+aws-smithy-runtime-api = { version = "1", features = [
+    "client",
+], optional = true }
+aws-smithy-types = { version = "1", optional = true }
+http = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "time",
+], optional = true }
+
+[features]
+test-utils = [
+    "aws-smithy-async",
+    "aws-smithy-http-client",
+    "aws-smithy-runtime",
+    "aws-smithy-runtime-api",
+    "aws-smithy-types",
+    "http",
+    "serde_json",
+    "tokio",
+]

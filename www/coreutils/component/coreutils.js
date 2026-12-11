@@ -34,6 +34,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
   }
   const ASYNC_STATE = new Map();
   const HANDLE_INDEX_SPACES = new Map();
+  const WebAssemblyRuntimeError = WebAssembly.RuntimeError;
   
   function getHandleIndexSpace(key) {
     let space = HANDLE_INDEX_SPACES.get(key);
@@ -45,7 +46,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       space = {
         next: 1,
         free: [],
-        alloc() { return this.free.length > 0 ? this.free.pop() : this.next++; },
+        alloc() {
+          if (this.free.length > 0) { return this.free.pop(); }
+          // (Canonical ABI `Table.add` traps past `Table.MAX_LENGTH`)
+          if (this.next > 2 ** 28 - 1) { throw new WebAssemblyRuntimeError('handle table full'); }
+          return this.next++;
+        },
         release(idx) { this.free.push(idx); },
       };
       HANDLE_INDEX_SPACES.set(key, space);
@@ -67,12 +73,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       return { promise, resolve, reject };
     }
   }
-  
-  const _debugLog = (...args) => {
-    if (!globalThis?.process?.env?.JCO_DEBUG) { return; }
-    console.debug(...args);
-  };
-  
+  const _debugLog = (options?.debug ?? !!globalThis?.process?.env?.JCO_DEBUG) ? (message, ...args) => console.debug(message, ...args) : () => {};
   class Waitable {
     #componentIdx;
     
@@ -99,6 +100,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
     
     componentIdx() { return this.#componentIdx; }
     isInSet() { return this.#waitableSet !== null; }
+    
+    // Whether a synchronous built-in is blocked waiting on this waitable.
+    hasSyncWaiter() { return this.#hasSyncWaiter; }
+    setSyncWaiter(value) { this.#hasSyncWaiter = value; }
     
     idx() { return this.#idx; }
     setIdx(idx) {
@@ -203,7 +208,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
     const INSTANCE_FLAGS = new Map();
     const STORE_TRAP = { error: null, stopped: false, resourceTables: [], stopWaiters: new Set(), disposed: new WeakSet(), onTrap: options?.onTrap ?? null, trapsReported: new WeakSet() };
     const ASYNC_TASKS_BY_COMPONENT_IDX = new Map();
-    const STORE_ASYNC_STATE = { deadlockCheck: null, pendingHostOperations: 0, idleWaiters: new Set() };
+    const STORE_ASYNC_STATE = { deadlockCheck: null, pendingHostOperations: 0, hostOperationsByComponent: null, idleWaiters: new Set(), syncCalls: [], heldResumptions: [] };
     
     function _isIdle() {
       if (STORE_TRAP.error !== null) { return true; }
@@ -219,7 +224,6 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       STORE_ASYNC_STATE.idleWaiters.clear();
       for (const resolve of waiters) { resolve(); }
     }
-    const WebAssemblyRuntimeError = WebAssembly.RuntimeError;
     
     const CORE_TRAP_MESSAGES = new Map([
     ['unreachable', "wasm trap: wasm `unreachable` instruction executed"],
@@ -249,62 +253,137 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       try { STORE_TRAP.onTrap(err); } catch (e) { queueMicrotask(() => { throw e; }); }
     }
     
+    // Trap a call of a non-async-typed function that can no longer go on.
+    //
+    // In the Canonical ABI (`canon_lift`, `not ft.async_`), whenever a thread of
+    // such a call blocks or exits without switching to another thread, the call
+    // resumes a ready thread of its instance, and traps if there is none. The
+    // decision is taken where the thread blocks, so this runs as each thread
+    // within the call blocks or exits, and when the deadlock check runs.
+    //
+    // The call goes on while a thread of its instance is ready; while a stack
+    // within the call has not blocked (it is running, about to resume, or in a
+    // host call, where the host is still running on it); or while host work its
+    // instance started is pending, which may make one of its threads ready.
+    // Threads of other instances are never candidates.
+    function _checkSyncCallBlocked() {
+      if (STORE_TRAP.error !== null || STORE_TRAP.stopped) { return false; }
+      const call = STORE_ASYNC_STATE.syncCalls.at(-1);
+      if (call === undefined || call.task.isResolvedState() || call.task.isRejected()) { return false; }
+      const hostOperations = STORE_ASYNC_STATE.hostOperationsByComponent;
+      // (host work of an unknown instance may be the call's)
+      if (hostOperations?.has(call.componentIdx) || hostOperations?.has(-1)) {
+        return false;
+      }
+      for (const state of ASYNC_STATE.values()) {
+        if (state.componentIdx() === call.componentIdx && state.hasSyncCallCandidate()) { return false; }
+        if (state.hasRunningStackWithin(call)) { return false; }
+      }
+      _trapBlockedStore(call);
+      return true;
+    }
+    
+    // Trap the store because it cannot make progress, failing every unresolved
+    // task that waits. `syncCall` is the call of a non-async-typed function that
+    // blocked, when that is why the store cannot make progress.
+    function _trapBlockedStore(syncCall) {
+      const suspendedTasks = new Set();
+      for (const state of ASYNC_STATE.values()) {
+        for (const meta of state.suspendedTaskMetas()) {
+          suspendedTasks.add(meta.task);
+        }
+      }
+      
+      const unresolvedRoots = new Set();
+      for (const task of suspendedTasks) {
+        const root = task.getRootTask();
+        if (!root.isResolvedState()) { unresolvedRoots.add(root); }
+      }
+      // A task whose threads have all exited unresolved is not pending work:
+      // it can never run again. Whoever waits on it is blocked for good.
+      const exitedTasks = new Set();
+      for (const state of ASYNC_STATE.values()) {
+        for (const task of state.unresolvedExitedTasks()) {
+          exitedTasks.add(task);
+          unresolvedRoots.add(task.getRootTask());
+        }
+      }
+      
+      // With a call of a non-async-typed function in progress, nothing but
+      // its instance's threads may run until it returns, so running out of
+      // ready threads is that call blocking with none to switch to (Canonical
+      // ABI `canon_lift`), rather than a deadlock of the event loop.
+      if (syncCall !== undefined) {
+        unresolvedRoots.add(syncCall.task.getRootTask());
+      }
+      if (unresolvedRoots.size === 0) { return; }
+      
+      const err = new WebAssemblyRuntimeError(
+      syncCall === undefined
+      ? 'wasm trap: deadlock detected: event loop cannot make further progress'
+      : 'cannot block a synchronous task before returning'
+      );
+      // Which tasks were waiting, and on whose behalf. The message stays
+      // exactly what the Canonical ABI calls for, so this rides alongside
+      // it: a deadlock reported from a real program is otherwise a bare
+      // sentence, and the state that produced it is gone by the time
+      // anyone reads the failure.
+      const describeTask = (task) => ({
+        taskID: task.id(),
+        componentIdx: task.componentIdx(),
+        state: task.taskState(),
+        rootTaskID: task.getRootTask().id(),
+      });
+      err.deadlockDetail = {
+        pendingHostOperations: STORE_ASYNC_STATE.pendingHostOperations,
+        suspendedTasks: [...suspendedTasks].map(describeTask),
+        // (a task whose threads all exited unresolved is often what the
+        // others wait on)
+        exitedTasks: [...exitedTasks].map(describeTask),
+        unresolvedRootTaskIDs: [...unresolvedRoots].map((root) => root.id()),
+      };
+      STORE_TRAP.error = err;
+      for (const root of unresolvedRoots) {
+        root.setErrored(err);
+        root.reject(err);
+      }
+      // Exited tasks are rejected too: a synchronous caller waits on the
+      // callee task itself, not on its own root.
+      for (const task of [...suspendedTasks, ...exitedTasks]) {
+        if (!task.isResolvedState() && unresolvedRoots.has(task.getRootTask())) {
+          task.setErrored(err);
+          task.reject(err);
+        }
+      }
+      // A deadlock is a trap of the whole store: no instance may be entered again.
+      for (const state of ASYNC_STATE.values()) { state.markTrapped(err); }
+      for (const state of ASYNC_STATE.values()) {
+        state.abandonLockWaiters();
+        state.abandonEntrySlotWaiters();
+      }
+      for (const state of ASYNC_STATE.values()) { state.runTickLoop(); }
+    }
+    
     function _checkForDeadlock() {
       if (STORE_ASYNC_STATE.deadlockCheck !== null || STORE_TRAP.error !== null) { return; }
       STORE_ASYNC_STATE.deadlockCheck = setTimeout(() => {
         STORE_ASYNC_STATE.deadlockCheck = null;
-        if (STORE_TRAP.error !== null || STORE_ASYNC_STATE.pendingHostOperations > 0) { return; }
-        
-        const suspendedTasks = new Set();
+        if (STORE_TRAP.error !== null) { return; }
+        // A call of a non-async-typed function decides for itself whether it
+        // can go on: host work of the instances it holds back cannot help it.
+        const syncCall = STORE_ASYNC_STATE.syncCalls.at(-1);
+        if (syncCall !== undefined && !syncCall.task.isResolvedState() && !syncCall.task.isRejected()) {
+          _checkSyncCallBlocked();
+          return;
+        }
+        if (STORE_ASYNC_STATE.pendingHostOperations > 0) { return; }
         for (const state of ASYNC_STATE.values()) {
           if (state.hasPendingSchedulerWork()) {
             state.runTickLoop();
             return;
           }
-          for (const meta of state.suspendedTaskMetas()) {
-            suspendedTasks.add(meta.task);
-          }
         }
-        
-        const unresolvedRoots = new Set();
-        for (const task of suspendedTasks) {
-          const root = task.getRootTask();
-          if (!root.isResolvedState()) { unresolvedRoots.add(root); }
-        }
-        if (unresolvedRoots.size === 0) { return; }
-        
-        const err = new WebAssemblyRuntimeError('wasm trap: deadlock detected: event loop cannot make further progress');
-        // Which tasks were waiting, and on whose behalf. The message stays
-        // exactly what the Canonical ABI calls for, so this rides alongside
-        // it: a deadlock reported from a real program is otherwise a bare
-        // sentence, and the state that produced it is gone by the time
-        // anyone reads the failure.
-        err.deadlockDetail = {
-          pendingHostOperations: STORE_ASYNC_STATE.pendingHostOperations,
-          suspendedTasks: [...suspendedTasks].map((task) => ({
-            taskID: task.id(),
-            componentIdx: task.componentIdx(),
-            state: task.taskState(),
-            rootTaskID: task.getRootTask().id(),
-          })),
-          unresolvedRootTaskIDs: [...unresolvedRoots].map((root) => root.id()),
-        };
-        STORE_TRAP.error = err;
-        for (const root of unresolvedRoots) {
-          root.setErrored(err);
-          root.reject(err);
-        }
-        for (const task of suspendedTasks) {
-          if (!task.isResolvedState() && unresolvedRoots.has(task.getRootTask())) {
-            task.setErrored(err);
-            task.reject(err);
-          }
-        }
-        // A deadlock is a trap of the whole store: no instance may be entered again.
-        for (const state of ASYNC_STATE.values()) { state.markTrapped(err); }
-        for (const state of ASYNC_STATE.values()) { state.abandonLockWaiters(); }
-        for (const state of ASYNC_STATE.values()) { state.abandonAdmissionWaiters(); }
-        for (const state of ASYNC_STATE.values()) { state.runTickLoop(); }
+        _trapBlockedStore(undefined);
       }, 0);
     }
     
@@ -329,25 +408,36 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       data() { return this.#data; }
       
+      // Slot of `rep` in `#data`, or -1 if `rep` is outside the table (Canonical
+      // ABI `Table.get`, `Table.MAX_LENGTH`). `rep << 1` would wrap at 2 ** 31
+      // and alias a live entry.
+      #slot(rep) {
+        if (!Number.isInteger(rep) || rep <= 0 || rep > 2 ** 28 - 1) { return -1; }
+        const idx = rep * 2;
+        return idx < this.#data.length ? idx : -1;
+      }
+      
       insert(val) {
         if (this.#space !== null) {
           const rep = this.#space.alloc();
-          this.#data[rep << 1] = val;
-          this.#data[(rep << 1) + 1] = null;
+          this.#data[rep * 2] = val;
+          this.#data[rep * 2 + 1] = null;
           this.#size += 1;
           return rep;
         }
         _debugLog('[RepTable#insert()] args', { val, target: this.target });
         const freeIdx = this.#data[0];
         if (freeIdx === 0) {
+          // (Canonical ABI `Table.add`)
+          const rep = this.#data.length >> 1;
+          if (rep > 2 ** 28 - 1) { throw new WebAssemblyRuntimeError('handle table full'); }
           this.#data.push(val);
           this.#data.push(null);
-          const rep = (this.#data.length >> 1) - 1;
           _debugLog('[RepTable#insert()] inserted', { val, target: this.target, rep });
           this.#size += 1;
           return rep;
         }
-        const placementIdx = freeIdx << 1;
+        const placementIdx = freeIdx * 2;
         if (this.#data[placementIdx] !== RepTable.FREE) {
           throw new Error('corrupt rep table freelist: head does not point at a freed slot');
         }
@@ -363,7 +453,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         _debugLog('[RepTable#get()] args', { rep, target: this.target });
         if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during get, (cannot be 0)'); }
         
-        const baseIdx = rep << 1;
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) { return undefined; }
         const val = this.#data[baseIdx];
         if (val === RepTable.FREE) { return undefined; }
         return val;
@@ -371,21 +462,25 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       contains(rep) {
         _debugLog('[RepTable#contains()] args', { rep, target: this.target });
-        if (rep === 0) { throw new Error('invalid resource rep during contains, (cannot be 0)'); }
+        if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during contains, (cannot be 0)'); }
         
-        const baseIdx = rep << 1;
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) { return false; }
         const val = this.#data[baseIdx];
         return val !== RepTable.FREE && !!val;
       }
       
       remove(rep) {
         _debugLog('[RepTable#remove()] args', { rep, target: this.target });
-        if (rep === 0) { throw new Error('invalid resource rep during remove, (cannot be 0)'); }
+        if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during remove, (cannot be 0)'); }
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) {
+          throw new WebAssemblyRuntimeError(`unknown handle index ${rep >>> 0}`);
+        }
         if (this.#space !== null) {
-          const baseIdx = rep << 1;
           const val = this.#data[baseIdx];
           if (val === undefined || val === RepTable.FREE) {
-            throw new WebAssemblyRuntimeError(`unknown handle index ${rep}`);
+            throw new WebAssemblyRuntimeError(`unknown handle index ${rep >>> 0}`);
           }
           this.#data[baseIdx] = RepTable.FREE;
           this.#data[baseIdx + 1] = null;
@@ -393,15 +488,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           this.#space.release(rep);
           return val;
         }
-        if (this.#data.length === 2) { throw new Error('invalid'); }
-        
-        const baseIdx = rep << 1;
-        if (baseIdx >= this.#data.length) {
-          throw new Error(`invalid rep [${rep}] during remove, out of range`);
-        }
         const val = this.#data[baseIdx];
         if (val === RepTable.FREE) {
-          throw new WebAssemblyRuntimeError(`double removal of rep [${rep}] (already freed)`);
+          throw new WebAssemblyRuntimeError(`double removal of rep [${rep >>> 0}] (already freed)`);
         }
         
         this.#data[baseIdx] = RepTable.FREE;
@@ -418,7 +507,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         _debugLog('[RepTable#clear()] args', { target: this.target });
         if (this.#space) {
           for (let rep = 1; rep < this.#data.length / 2; rep++) {
-            if (this.#data[(rep << 1) + 1] === null && this.#data[rep << 1] !== RepTable.FREE) {
+            if (this.#data[rep * 2 + 1] === null && this.#data[rep * 2] !== RepTable.FREE) {
               this.#space.release(rep);
             }
           }
@@ -442,16 +531,21 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #componentIdx;
       #callingAsyncImport = false;
-      #syncImportWait = promiseWithResolvers();
+      #syncImportWait;
       #lockHolderTaskID = null;
       #lockWaiters = [];
-      #admissionQueue = [];
+      #numWaitingToEnter = 0;
+      #enteringTaskID = null;
+      #entrySlotWaiters = [];
+      #entrySlotOfferedTo = null;
       #lockHandoffScheduled = false;
       #pendingTaskStarts = 0;
       #parkedTasks = new Map();
       // Suspended threads, oldest first (a Map iterates in insertion
       // order, so no separate queue is kept for them).
       #suspendedThreadsByRef = new Map();
+      // Tasks whose threads all exited before they resolved.
+      #unresolvedExits = new Set();
       #errored = null;
       #trapped = false;
       #trapError = null;
@@ -492,7 +586,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return () => clearTimeout(handle);
       }
       
-      #onExclusiveReleaseHandlers = [];
+      #onExclusiveReleaseHandlers;
       
       #mayLeave = true;
       
@@ -576,12 +670,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #notifySyncImportEnd() {
         const existing = this.#syncImportWait;
-        this.#syncImportWait = promiseWithResolvers();
-        existing.resolve();
+        this.#syncImportWait = undefined;
+        existing?.resolve();
       }
       
       async waitForSyncImportCallEnd() {
-        await this.#syncImportWait.promise;
+        await (this.#syncImportWait ??= promiseWithResolvers()).promise;
       }
       
       setBackpressure(v) {
@@ -600,7 +694,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         const newValue = this.getBackpressure() + 1;
         if (newValue >= 2**16) {
-          throw new Error(`invalid new backpressure value [${newValue}], overflow`);
+          throw new WebAssemblyRuntimeError('backpressure counter overflow');
         }
         return this.setBackpressure(newValue);
       }
@@ -676,13 +770,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
       }
       
-      // The per-slice mutual-exclusion lock for guest execution in this
-      // component instance. Guest slices (callback invocations and
+      // The per-turn mutual-exclusion lock for guest execution in this
+      // component instance. Guest turns (callback invocations and
       // sync-lifted bodies) must be atomic per component even across the
       // JSPI suspensions jco introduces for host imports: wit-bindgen's
       // executors publish per-task state in single linear-memory cells
       // (the wasip3-task pointer, context-local storage discipline) that
-      // an interleaved slice of the same component corrupts
+      // an interleaved turn of the same component corrupts
       //
       // The lock is *owned*: acquisition records the holder task and
       // release is a no-op for anyone else, so a task exiting can no
@@ -736,35 +830,75 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         });
       }
       
-      // Release every queued entry without granting ownership, so that
-      // calls waiting to enter a trapped store fail instead of hanging.
-      // FIFO admission of tasks entering this instance (Canonical ABI
-      // `inst.pending`): a task enters only after every task that asked to
-      // enter before it has entered or given up, so calls enter in the order
-      // they were made, whatever each waits for on the way.
-      takeAdmissionTicket(taskID) {
-        const ticket = { taskID, ...promiseWithResolvers() };
-        this.#admissionQueue.push(ticket);
-        return ticket;
-      }
-      hasPendingAdmissions() { return this.#admissionQueue.length > 0; }
-      waitForAdmissionTurn(ticket) {
-        if (this.#admissionQueue[0] === ticket) { return; }
-        return ticket.promise;
-      }
-      releaseAdmissionTicket(ticket) {
-        const idx = this.#admissionQueue.indexOf(ticket);
-        if (idx === -1) { return; }
-        this.#admissionQueue.splice(idx, 1);
-        if (idx === 0 && this.#admissionQueue.length > 0) {
-          this.#admissionQueue[0].resolve();
+      // Canonical ABI `num_waiting_to_enter` (`Task.enter_implicit_thread`):
+      // while any task waits to enter this instance, a new entry waits at
+      // least once, then only for its own condition. A task that may enter
+      // is never held behind one that may not.
+      numWaitingToEnter() { return this.#numWaitingToEnter; }
+      addWaitingToEnter() { this.#numWaitingToEnter++; }
+      removeWaitingToEnter() {
+        if (this.#numWaitingToEnter === 0) {
+          throw new Error('unexpectedly negative number of tasks waiting to enter');
         }
+        this.#numWaitingToEnter--;
       }
-      // Release every queued entry (the instance trapped): each then fails
-      // in `enter()` instead of waiting forever.
-      abandonAdmissionWaiters() {
-        const tickets = this.#admissionQueue.splice(0);
-        for (const ticket of tickets) { ticket.resolve(); }
+      
+      // The Canonical ABI runs an entered task until it first returns or
+      // blocks before anything else enters. A task entered through `enter()`
+      // runs only once that resolves, so it holds this slot until its first
+      // turn ends, and later entries observe that turn's effects (e.g.
+      // backpressure it set).
+      hasEnteringTask() { return this.#enteringTaskID !== null; }
+      // Whether the slot keeps the given task from entering: another task
+      // holds it, or other tasks wait for it ahead of this one.
+      entrySlotBusy(taskID) {
+        if (this.#enteringTaskID !== null) { return true; }
+        if (this.#entrySlotOfferedTo !== null) { return this.#entrySlotOfferedTo !== taskID; }
+        return this.#entrySlotWaiters.length > 0;
+      }
+      // In the Canonical ABI, a call whose entry finds the slot held would
+      // run after that entry's initial invocation, before any other thread of the
+      // instance. Tasks waiting only for the slot therefore get it in
+      // arrival order as soon as it is free, without going through the
+      // scheduler, which could resume other threads of the instance first.
+      // The returned promise resolves once the slot is offered to the task, which
+      // then enters (`beginEntry`) or passes the slot on (`passEntrySlot`).
+      waitForEntrySlot(taskID) {
+        return new Promise((resolve) => { this.#entrySlotWaiters.push({ taskID, resolve }); });
+      }
+      passEntrySlot(taskID) {
+        if (this.#entrySlotOfferedTo !== taskID) { return false; }
+        this.#entrySlotOfferedTo = null;
+        this.#handOffEntrySlot();
+        return true;
+      }
+      #handOffEntrySlot() {
+        if (this.#enteringTaskID !== null || this.#entrySlotOfferedTo !== null) { return; }
+        const next = this.#entrySlotWaiters.shift();
+        if (!next) {
+          // Tasks waiting to enter through the scheduler may enter now.
+          if (this.#suspendedThreadsByRef.size > 0) { this.runTickLoop(); }
+          return;
+        }
+        this.#entrySlotOfferedTo = next.taskID;
+        next.resolve();
+      }
+      abandonEntrySlotWaiters() {
+        this.#entrySlotOfferedTo = null;
+        for (const waiter of this.#entrySlotWaiters.splice(0)) { waiter.resolve(); }
+      }
+      beginEntry(taskID) {
+        if (this.#enteringTaskID !== null) {
+          throw new Error(`task [${taskID}] cannot enter component [${this.#componentIdx}] while task [${this.#enteringTaskID}] is entering`);
+        }
+        if (this.#entrySlotOfferedTo === taskID) { this.#entrySlotOfferedTo = null; }
+        this.#enteringTaskID = taskID;
+      }
+      endEntry(taskID) {
+        if (this.#enteringTaskID !== taskID) { return false; }
+        this.#enteringTaskID = null;
+        this.#handOffEntrySlot();
+        return true;
       }
       
       abandonLockWaiters() {
@@ -801,7 +935,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         // Make the release observable before handing the lock to the next
-        // asynchronous guest slice.
+        // asynchronous guest turn.
         //
         // Release handlers may expose a lifted value whose consumer immediately
         // performs a synchronous call on the same component; that call must run
@@ -809,15 +943,24 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // lock-free fallback code.
         this.#lockHolderTaskID = null;
         
-        this.#onExclusiveReleaseHandlers = this.#onExclusiveReleaseHandlers.filter(v => !!v);
-        for (const [idx, f] of this.#onExclusiveReleaseHandlers.entries()) {
-          try {
-            this.#onExclusiveReleaseHandlers[idx] = null;
-            f();
-          } catch (err) {
-            _debugLog("error while executing handler for next exclusive release", err);
-            throw err;
+        // Ordinary synchronous exits have no callbacks. When a handler releases the lock
+        // reentrantly, both releases drain the same FIFO. Advance the shared cursor before
+        // calling the handler so it runs once, even if it reenters or throws.
+        const handlers = this.#onExclusiveReleaseHandlers;
+        if (handlers?.callbacks.length) {
+          while (handlers.next < handlers.callbacks.length) {
+            const index = handlers.next++;
+            const fn = handlers.callbacks[index];
+            handlers.callbacks[index] = undefined;
+            try {
+              fn();
+            } catch (err) {
+              _debugLog("error while executing handler for next exclusive release", err);
+              throw err;
+            }
           }
+          handlers.callbacks.length = 0;
+          handlers.next = 0;
         }
         this.#scheduleLockHandoff();
         return true;
@@ -844,7 +987,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       onNextExclusiveRelease(fn) {
         _debugLog('[ComponentAsyncState#()onNextExclusiveRelease] registering');
-        this.#onExclusiveReleaseHandlers.push(fn);
+        const handlers = (this.#onExclusiveReleaseHandlers ??= { callbacks: [], next: 0 });
+        handlers.callbacks.push(fn);
       }
       
       async waitForExclusiveRelease() {
@@ -862,7 +1006,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       suspendTask(args) {
         const { task, ...opts } = args;
-        task.endFirstSlice();
+        task.endInitialInvocationOnBlock();
         return this.suspendThread({ thread: task.defaultThread(), ...opts });
       }
       
@@ -890,6 +1034,28 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
       }
       
+      // Record a task whose last thread exited before it resolved. Nothing
+      // can resolve it any more, so let the deadlock detector account for
+      // whoever waits on it.
+      noteUnresolvedExit(task) {
+        this.#unresolvedExits.add(task);
+        _checkForDeadlock();
+      }
+      
+      // Tasks whose threads all exited unresolved while their root task is
+      // still unresolved. Tasks under a resolved root are forgotten: no
+      // caller can be blocked on them any more.
+      *unresolvedExitedTasks() {
+        for (const task of this.#unresolvedExits) {
+          const root = task.getRootTask();
+          if (root.isResolvedState() || root.isRejected()) {
+            this.#unresolvedExits.delete(task);
+          } else {
+            yield task;
+          }
+        }
+      }
+      
       #removeSuspendedThreadMeta(thread) {
         const meta = this.#suspendedThreadsByRef.get(thread);
         this.#suspendedThreadsByRef.delete(thread);
@@ -897,7 +1063,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
       
       suspendThread(args) {
-        const { thread, readyFn, cancellable, onResume, suspended = false } = args;
+        const { thread, readyFn, cancellable, onResume, suspended = false, switching = false } = args;
         _debugLog('[ComponentAsyncState#suspendThread()]', {
           threadID: thread.id(),
           taskID: thread.taskID(),
@@ -931,6 +1097,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         
         this.runTickLoop();
         _checkForDeadlock();
+        // A thread blocking returns control to a sync call in progress,
+        // which goes on only if it can (Canonical ABI `canon_lift`). A
+        // thread switching straight to another one does not.
+        if (!switching) { this.checkSyncCallBlocked(); }
         
         return promise;
       }
@@ -955,9 +1125,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return this.#suspendedThreadsByRef.get(thread)?.suspended ?? false;
       }
       
+      // Readiness as `thread.{suspend,yield}-then-promote` sees it: the same
+      // condition the scheduler uses, including the exclusive lock (Canonical
+      // ABI `Thread.ready`, whose callback readiness waits for the lock).
       isThreadReady(thread) {
         const meta = this.#suspendedThreadsByRef.get(thread);
-        return !!meta && !meta.suspended && (meta.thread.isRejected() || meta.readyFn());
+        return !!meta && !meta.suspended && this.suspendedThreadReady(thread);
       }
       
       suspendedThreadReady(thread) {
@@ -968,6 +1141,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         if (this.isTrapped() || meta.thread.isRejected()) { return true; }
         if (!meta.readyFn()) { return false; }
+        // Only the implicit thread of a task that takes the exclusive lock
+        // waits for it; threads made by `thread.new-indirect` never do.
+        if (!meta.thread.isImplicit()) { return true; }
         const task = meta.thread.task();
         return !task.needsExclusiveLock()
         || !this.isExclusivelyLocked()
@@ -980,17 +1156,142 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       hasPendingSchedulerWork() {
         if (this.#pendingTaskStarts > 0) { return true; }
         if (this.#lockHandoffScheduled) { return true; }
+        if (this.#heldBySyncCall()) { return false; }
         for (const meta of this.#suspendedThreadsByRef.values()) {
           if (this.suspendedThreadReady(meta.thread)) { return true; }
         }
         return false;
       }
       
+      // A thread of this instance that a sync call into it may resume: a
+      // ready thread of an entered task (Canonical ABI `canon_lift` picks
+      // among the ready threads of `inst.threads`, which a task joins as it
+      // enters). The thread of a task still waiting to enter is no candidate.
+      hasSyncCallCandidate() {
+        for (const thread of this.#suspendedThreadsByRef.keys()) {
+          if (!thread.hasIndex()) { continue; }
+          if (this.suspendedThreadReady(thread)) { return true; }
+        }
+        return false;
+      }
+      
+      // Whether a stack of this instance within the sync call has not
+      // blocked: it runs, is about to resume, or is in a host call. Such a
+      // stack is still running in the Canonical ABI, so the call has not yet
+      // reached the point where it decides whether to trap.
+      hasRunningStackWithin(call) {
+        // A task start or lock handoff in flight runs guest code next.
+        if (this.#pendingTaskStarts > 0 || this.#lockHandoffScheduled) { return true; }
+        const data = this.threads.data();
+        for (let i = 2; i < data.length; i += 2) {
+          const thread = data[i];
+          if (thread === null || typeof thread !== 'object') { continue; }
+          if (this.#suspendedThreadsByRef.has(thread)) { continue; }
+          if (!ComponentAsyncState.#isWithinSyncCall(thread.task(), call)) { continue; }
+          const callee = thread.awaitedCallee();
+          if (callee !== null && !this.#calleeLetsCallerRun(callee)) { continue; }
+          return true;
+        }
+        return false;
+      }
+      
+      // Whether a thread that waits on a callee through a synchronous
+      // lowering is about to resume or runs the callee's code. Once the
+      // callee has entered, its own threads tell whether it still runs. A
+      // callee that waits to enter through the scheduler is blocked.
+      #calleeLetsCallerRun(callee) {
+        if (callee.isResolvedState() || callee.isRejected()) { return true; }
+        if (callee.hasEntered()) { return false; }
+        const state = ASYNC_STATE.get(callee.componentIdx());
+        return state === undefined || !state.isTaskSuspended(callee.id());
+      }
+      
+      checkSyncCallBlocked() {
+        return _checkSyncCallBlocked();
+      }
+      
+      // Calls of non-async-typed functions (Canonical ABI `canon_lift` with
+      // `not ft.async_`) are tracked store-wide, innermost last. Until such a
+      // call's task resolves, the spec resumes only ready threads of the
+      // callee's instance, and traps if there are none; nothing else in the
+      // store runs.
+      beginSyncCall(task) {
+        STORE_ASYNC_STATE.syncCalls.push({ componentIdx: this.#componentIdx, task });
+      }
+      
+      endSyncCall(task) {
+        const syncCalls = STORE_ASYNC_STATE.syncCalls;
+        const idx = syncCalls.findIndex((call) => call.task === task);
+        if (idx === -1) { return; }
+        syncCalls.splice(idx, 1);
+        // Stacks held back by the call resume in the order their promises
+        // settled, unless another sync call still holds them back.
+        const top = syncCalls.at(-1);
+        const held = STORE_ASYNC_STATE.heldResumptions;
+        for (let i = 0; i < held.length; ) {
+          const { task: heldTask, resume } = held[i];
+          if (top !== undefined && !ComponentAsyncState.#isWithinSyncCall(heldTask, top)) {
+            i++;
+            continue;
+          }
+          held.splice(i, 1);
+          resume();
+        }
+        // Instances held back by the call may run again.
+        for (const state of ASYNC_STATE.values()) {
+          if (state.hasPendingSchedulerWork()) { state.runTickLoop(); }
+        }
+      }
+      
+      // Whether a task runs on behalf of a sync call: it belongs to the call's
+      // instance, or the call waits on it through synchronous lowerings (its
+      // stack is part of the call's stack).
+      static #isWithinSyncCall(task, call) {
+        let current = task;
+        for (;;) {
+          if (current === call.task || current.componentIdx() === call.componentIdx) { return true; }
+          const subtask = current.getParentSubtask();
+          if (!subtask || subtask.isAsync) { return false; }
+          current = subtask.getParentTask();
+        }
+      }
+      
+      // Resume a stack of this instance that waited on a promise of the
+      // host. While a sync call into another instance is in progress, only
+      // that instance runs (Canonical ABI `canon_lift`, `not ft.async_`):
+      // the stack resumes once the call has returned.
+      resumeWhenNotHeld(task, resume) {
+        const call = STORE_ASYNC_STATE.syncCalls.at(-1);
+        if (call === undefined || task === null || task === undefined
+        || ComponentAsyncState.#isWithinSyncCall(task, call)) {
+          resume();
+          return;
+        }
+        STORE_ASYNC_STATE.heldResumptions.push({ task, resume });
+      }
+      
+      // Whether a call of a non-async-typed function into another instance
+      // is in progress, so that this instance's threads may not be resumed.
+      #heldBySyncCall() {
+        const top = STORE_ASYNC_STATE.syncCalls.at(-1);
+        return top !== undefined && top.componentIdx !== this.#componentIdx;
+      }
+      
       stop() {
         this.#tickLoop?.();
         this.#tickLoop = null;
         this.abandonLockWaiters();
-        this.abandonAdmissionWaiters();
+        this.abandonEntrySlotWaiters();
+        // Stacks held back by a sync call resume too, to observe the stop.
+        const held = STORE_ASYNC_STATE.heldResumptions;
+        for (let i = 0; i < held.length; ) {
+          if (held[i].task.componentIdx() !== this.#componentIdx) {
+            i++;
+            continue;
+          }
+          const [{ resume }] = held.splice(i, 1);
+          resume();
+        }
         for (const thread of [...this.#suspendedThreadsByRef.keys()]) {
           this.resumeThread(thread);
         }
@@ -1006,9 +1307,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             return;
           }
           if (result === ComponentAsyncState.TickResult.IDLE) {
+            // This also runs while a synchronous call into another
+            // instance holds this one back: the loop keeps polling, so
+            // that it notices readiness and takes part in the store-wide
+            // idle check both during the call and after it ends.
             _checkForDeadlock();
           }
-          // Let resumed microtasks drain before the next slice;
+          // Let resumed microtasks drain before the next turn;
           // otherwise poll at the idle cadence.
           this.#tickLoop = result === ComponentAsyncState.TickResult.RESUMED
           ? ComponentAsyncState.#onNextMacrotask(run)
@@ -1020,6 +1325,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       tick() {
         // (resuming returns immediately below, so the map is never
         // mutated while this loop is still iterating it)
+        const held = this.#heldBySyncCall();
         for (const [thread, meta] of this.#suspendedThreadsByRef) {
           if (!meta || !meta.readyFn) {
             throw new Error(`missing/invalid thread meta despite thread [${thread.id()}] being present`);
@@ -1031,7 +1337,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             return ComponentAsyncState.TickResult.RESUMED;
           }
           
-          if (!this.suspendedThreadReady(thread)) { continue; }
+          if (held || !this.suspendedThreadReady(thread)) { continue; }
           
           _debugLog('[ComponentAsyncState#tick()] resuming thread via tick', {
             threadID: thread.id(),
@@ -1178,7 +1484,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         put(i, ch);
       }
-      return { ptr, len, codepoints: [...str].length };
+      return { ptr, len };
     }
     
     
@@ -1227,10 +1533,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       // Compute the exact allocation size up front. Some older preview1
       // adapters only support an initial allocation, not a subsequent shrink.
       let len = 0;
-      let codepoints = 0;
       for (let i = 0; i < s.length; i++) {
         const ch = s.charCodeAt(i);
-        codepoints++;
         if (ch < 0x80) { len += 1; }
         else if (ch < 0x800) { len += 2; }
         else if (ch >= 0xd800 && ch <= 0xdbff &&
@@ -1241,15 +1545,62 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         } else { len += 3; }
       }
       const ptr = realloc(0, 0, 1, len);
-      const { read, written } = TEXT_ENCODER_UTF8.encodeInto(
-      s,
-      new Uint8Array(memory.buffer, ptr, len),
-      );
+      const out = new Uint8Array(memory.buffer, ptr, len);
+      let { read, written } = TEXT_ENCODER_UTF8.encodeInto(s, out);
       if (read !== s.length || written !== len) {
-        throw new Error('failed to encode whole string');
+        // An encoder may stop before the end although the allocation has
+        // room: Node.js 26.13 leaves out a final character in U+0400 to
+        // U+07FF of a string longer than 32 code units. Encode the rest
+        // here, measuring scalars the same way as the sizing loop above.
+        const failure = 'failed to encode whole string';
+        if (read >>> 0 !== read || read > s.length ||
+        written >>> 0 !== written || written > len) {
+          throw new Error(failure);
+        }
+        // Resuming inside a surrogate pair would encode its second half
+        // as a lone surrogate.
+        if (read > 0 && (s.charCodeAt(read - 1) & 0xfc00) === 0xd800 &&
+        (s.charCodeAt(read) & 0xfc00) === 0xdc00) {
+          throw new Error(failure);
+        }
+        for (let i = read; i < s.length; i++) {
+          let scalar = s.charCodeAt(i);
+          let size = 3;
+          if (scalar < 0x80) { size = 1; }
+          else if (scalar < 0x800) { size = 2; }
+          else if ((scalar & 0xf800) === 0xd800) {
+            const next = s.charCodeAt(i + 1);
+            if (scalar < 0xdc00 && (next & 0xfc00) === 0xdc00) {
+              scalar = 0x10000 + ((scalar - 0xd800) << 10) + (next - 0xdc00);
+              size = 4;
+              i++;
+            } else {
+              // A lone surrogate encodes as U+FFFD, as TextEncoder does.
+              scalar = 0xfffd;
+            }
+          }
+          if (written + size > len) { throw new Error(failure); }
+          
+          // Write the lead byte, then six bits of the scalar in each
+          // continuation byte.
+          if (size === 1) {
+            out[written++] = scalar;
+            continue;
+          }
+          if (size === 2) {
+            out[written++] = 0xc0 | (scalar >> 6);
+          } else if (size === 3) {
+            out[written++] = 0xe0 | (scalar >> 12);
+          } else {
+            out[written++] = 0xf0 | (scalar >> 18);
+            out[written++] = 0x80 | ((scalar >> 12) & 0x3f);
+          }
+          if (size > 2) { out[written++] = 0x80 | ((scalar >> 6) & 0x3f); }
+          out[written++] = 0x80 | (scalar & 0x3f);
+        }
+        if (written !== len) { throw new Error(failure); }
       }
-      const res = { ptr, len, codepoints };
-      return res;
+      return { ptr, len };
     }
     
     const T_FLAG = 1 << 30;
@@ -1260,29 +1611,58 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       rep >>>= 0;
       table._createdReps.add(rep);
       const handle = getHandleIndexSpace(table._componentIdx ?? table).alloc();
-      table[handle << 1] = 0;
-      table[(handle << 1) + 1] = rep + T_OWN;
+      table[handle * 2] = 0;
+      table[handle * 2 + 1] = rep + T_OWN;
       return handle;
+    }
+    
+    
+    function rscTableGet(table, handle) {
+      const scope = table[handle * 2];
+      const val = table[handle * 2 + 1];
+      const own = val >= T_OWN;
+      const rep = own ? val - T_OWN: val;
+      // (a freed or never allocated index has no entry in this table: its
+      // index may belong to another handle kind of the instance; `handle << 1`
+      // would wrap at 2 ** 31 and alias a live entry)
+      // Zero reps are valid; freed entries are identified by the scope flag.
+      if (val === undefined || (scope & T_FLAG) !== 0) {
+        const owner = table._resourcePeers?.find(peer =>
+        peer[handle * 2 + 1] !== undefined && (peer[handle * 2] & T_FLAG) === 0);
+        if (owner) {
+          throw new WebAssemblyRuntimeError(`handle index ${handle} used with the wrong type, expected ${table._resourceKind} but found a different ${owner._resourceKind}`);
+        }
+        throw new WebAssemblyRuntimeError(`unknown handle index ${handle >>> 0}`);
+      }
+      return { rep, scope, own };
     }
     
     const RESOURCE_SCOPE_TASKS = new Map();
     
-    function rscTableRemove(table, handle) {
-      const scope = table[handle << 1];
-      const val = table[(handle << 1) + 1];
+    function rscTableRemove(table, handle, requireOwn = false) {
+      const scope = table[handle * 2];
+      const val = table[handle * 2 + 1];
       const own = val >= T_OWN;
       const rep = own ? val - T_OWN: val;
       // A borrowed entry can store zero without being freed.
       if (val === undefined || (scope & T_FLAG) !== 0) {
-        throw new WebAssemblyRuntimeError(`unknown handle index ${handle}`);
+        const owner = table._resourcePeers?.find(peer =>
+        peer[handle * 2 + 1] !== undefined && (peer[handle * 2] & T_FLAG) === 0);
+        if (owner) {
+          throw new WebAssemblyRuntimeError(`handle index ${handle} used with the wrong type, expected ${table._resourceKind} but found a different ${owner._resourceKind}`);
+        }
+        throw new WebAssemblyRuntimeError(`unknown handle index ${handle >>> 0}`);
+      }
+      if (requireOwn && !own) {
+        throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own');
       }
       if (own && scope !== 0) {
         throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed');
       }
       const borrowTask = own ? undefined : RESOURCE_SCOPE_TASKS.get(scope);
       // Mark the slot freed and give its index back to the instance's space.
-      table[handle << 1] = T_FLAG;
-      table[(handle << 1) + 1] = 0;
+      table[handle * 2] = T_FLAG;
+      table[handle * 2 + 1] = 0;
       getHandleIndexSpace(table._componentIdx ?? table).release(handle);
       borrowTask?.removeBorrowedHandle();
       return { rep, scope, own };
@@ -1291,6 +1671,26 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
     let RESOURCE_SCOPE_ID = 0;
     
     let curResourceBorrows = [];
+    
+    function guardCannotLeave(componentIdx, fn, freshContextSlots = false) {
+      return (...args) => {
+        const state = getOrCreateAsyncState(componentIdx);
+        const previousMayLeave = state.mayLeave;
+        
+        // A function which may not leave its component instance cannot
+        // suspend, so it has finished by the time the call returns, even
+        // where the call yields a promise.
+        state.mayLeave = false;
+        if (freshContextSlots) { CURRENT_TASK_META.freshContextSlots = [0, 0]; }
+        try {
+          return fn(...args);
+        } finally {
+          if (freshContextSlots) { CURRENT_TASK_META.freshContextSlots = undefined; }
+          state.mayLeave = previousMayLeave;
+        }
+      };
+    }
+    
     const ASYNC_CURRENT_COMPONENT_IDXS = [];
     
     function getCurrentTask(componentIdx, taskID) {
@@ -1456,7 +1856,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       target;
       isAsync;
       isManualAsync;
-      // One execution slice awaited by the conditional cancel trampoline.
+      // One execution turn awaited by the conditional cancel trampoline.
       cancelProgress = null;
       
       constructor(args) {
@@ -1639,7 +2039,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // Starting a nested operation is a task execution boundary.
         // In particular, a cancellation handler may synchronously
         // enter an import which then suspends in the host.  Wake a
-        // supertask that is driving one cancellation slice so an
+        // supertask that is driving one cancellation turn so an
         // async `subtask.cancel` can report BLOCKED without waiting
         // for that nested operation to finish.
         this.#parentTask.notifyProgress();
@@ -1960,23 +2360,6 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       getOrCreateAsyncState(componentIdx).markTrapped(err);
       return err;
     }
-    
-    function _recordTrap(componentIdx, err, convertsRangeErrors = false) {
-      // A built-in reading or writing guest memory past its end fails with a
-      // DataView RangeError: that is the Canonical ABI's out-of-bounds trap.
-      if (convertsRangeErrors && err instanceof RangeError) {
-        err = new WebAssemblyRuntimeError('out of bounds memory access');
-      }
-      if (err instanceof WebAssemblyRuntimeError) {
-        // (a trampoline without a static instance records against the
-        // component whose guest code is running)
-        const idx = componentIdx ?? CURRENT_TASK_META.current?.componentIdx;
-        if (idx !== undefined && idx !== null) {
-          getOrCreateAsyncState(idx).markTrapped(err);
-        }
-      }
-      return err;
-    }
     const ASYNC_DETERMINISM = 'random';
     const _coinFlip = () => { return Math.random() > 0.5; };
     
@@ -2131,6 +2514,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #memoryIdx = null;
       #memory = null;
+      // The memory named by the task's lift, which a memory named by
+      // `task.return` must be: null if the lift names none, undefined if unknown.
+      #liftMemory = undefined;
       
       #callbackFn = null;
       #callbackFnName = null;
@@ -2139,8 +2525,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #getCalleeParamsFn = null;
       #calleeIsAsync = null;
-      #admissionTicket = null;
+      #holdsEntrySlot = false;
       #funcTypeIsAsync = false;
+      #syncCall = false;
       #returnResultTypeIdx = null;
       
       #stringEncoding = null;
@@ -2192,10 +2579,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         this.#isManualAsync = opts?.isManualAsync ?? false;
         this.#preserveFutureResult = opts?.preserveFutureResult ?? false;
         this.#entryFnName = opts.entryFnName;
-        // Tasks that execute guest slices (export calls, fused
+        // Tasks that execute guest turns (export calls, fused
         // callees) default to true; import-handler tasks pass false
         // explicitly (they run host code nested inside the caller's
-        // already-locked slice).
+        // already-locked turn).
         this.#callingWasmExport = opts?.callingWasmExport !== false;
         
         const {
@@ -2235,8 +2622,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           if (!this.#isAsync && !this.#isManualAsync) { return; }
           this.#completionValue = results;
           this.#completionReady = true;
-          // Publish after the current guest slice returns, so a trap
-          // in that slice can still reject the call. Do not wait for
+          // Publish after the current guest turn returns, so a trap
+          // in that turn can still reject the call. Do not wait for
           // task exit: detached work may require further host calls
           // or consumption of a returned resource's stream.
         });
@@ -2309,7 +2696,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           throw new WebAssemblyRuntimeError('borrow handles still remain at the end of the call');
         }
         for (const { table, handle } of this.#resourceLenders) {
-          const idx = handle << 1;
+          const idx = handle * 2;
           const lendCount = table[idx];
           if (!Number.isInteger(lendCount) || lendCount <= 0 || lendCount >= 2**30) {
             throw new Error('invalid resource lender state at scope exit');
@@ -2352,10 +2739,15 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
       
       getReturnMemory() { return this.#memory; }
+      // The string encoding of the lift, which `task.return` must match (null if unknown).
+      getReturnStringEncoding() { return this.#stringEncoding ?? null; }
       setReturnMemory(m) {
         if (m === null) { return; }
         this.#memory = m;
       }
+      
+      getLiftMemory() { return this.#liftMemory; }
+      setLiftMemory(m) { this.#liftMemory = m; }
       
       setReturnLowerFns(fns) { this.#returnLowerFns = fns; }
       getReturnLowerFns() { return this.#returnLowerFns; }
@@ -2377,11 +2769,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       // Registers a newly-created thread as belonging to this task
       // and assigns it its real, *component-instance-scoped* id
-      // (`Task.register_thread` in the canonical ABI) -- threads
-      // are addressed instance-wide (not per-task) so that a
+      // -- threads are addressed instance-wide (not per-task) so that a
       // thread of one task can target a thread of another, e.g.
       // via `thread.resume-later`.
-      addThread(thread) {
+      addThread(thread, opts) {
         // Host (-1) tasks model host-side import handling: there is no
         // component instance behind them, so no instance thread table to
         // register with (and none may be materialised on their behalf).
@@ -2390,29 +2781,47 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           this.#threads.push(thread);
           return thread;
         }
-        const cstate = getOrCreateAsyncState(this.#componentIdx);
-        thread.setId(cstate.threads.insert(thread));
         this.#threads.push(thread);
+        if (!opts?.indexOnEntry) {
+          const cstate = getOrCreateAsyncState(this.#componentIdx);
+          thread.setId(cstate.threads.insert(thread));
+        }
         return thread;
       }
       
-      #checkThreadExit() {
-        if (this.#threads.length === 1 && !this.isResolvedState() && !this.isRejected()) {
-          const err = new WebAssemblyRuntimeError(`(component [${this.#componentIdx}]) task [${this.#id}] exited without resolution`);
-          throw this.#componentIdx === -1 ? err : _recordTrap(this.#componentIdx, err);
-        }
+      // Canonical ABI `Task.enter_implicit_thread`: the implicit thread gets
+      // its index in the instance's thread table once the task enters,
+      // after any wait for backpressure or the exclusive lock, so a task
+      // that is still waiting holds no index.
+      #indexImplicitThread() {
+        const thread = this.defaultThread();
+        if (this.#componentIdx === -1 || !thread || thread.hasIndex()) { return; }
+        const cstate = getOrCreateAsyncState(this.#componentIdx);
+        thread.setId(cstate.threads.insert(thread));
       }
       
-      // Unregisters a thread that has finished running
-      // (`Task.unregister_thread`), freeing its instance-scoped id.
+      // Unregisters a thread that has finished running, freeing its
+      // instance-scoped id.
       removeThread(thread) {
-        this.#checkThreadExit();
         this.settleCompletion();
-        if (this.#componentIdx !== -1) {
-          const cstate = getOrCreateAsyncState(this.#componentIdx);
-          cstate.threads.remove(thread.id());
-        }
+        const cstate = this.#componentIdx === -1
+        ? null
+        : getOrCreateAsyncState(this.#componentIdx);
+        // A task that never entered holds no index to release.
+        if (cstate && thread.hasIndex()) { cstate.threads.remove(thread.id()); }
         this.#threads = this.#threads.filter(t => t !== thread);
+        
+        // The last thread of a task may exit before the task resolves. That
+        // is not a trap (Canonical ABI `Task.exit_implicit_thread`,
+        // component-model#767): the task stays unresolved for good, and only
+        // a caller that waits on it is affected.
+        if (cstate && this.#threads.length === 0 && !this.isResolvedState() && !this.isRejected()) {
+          cstate.noteUnresolvedExit(this);
+        }
+        // A thread exiting returns control to a sync call in progress,
+        // which goes on only if it can (Canonical ABI `canon_lift`).
+        cstate?.checkSyncCallBlocked();
+        
         if (this.#exited && this.#threads.length === 0) {
           clearCurrentThread(this.#componentIdx, this.#id);
         }
@@ -2477,13 +2886,35 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return this.#getCalleeParamsFn();
       }
       
-      // Legacy manually-async exports are sync-typed in the component
-      // but use JSPI precisely so their guest stack may suspend.
-      // Canonical ABI: only sync-typed callees may not block (`canon_lift`);
-      // an async-lifted callee may, even when called through a sync lowering.
+      // Whether this task's stack can suspend at all. Legacy manually-async
+      // exports are sync-typed in the component but use JSPI precisely so
+      // their guest stack may suspend. A sync-typed task whose stack can
+      // suspend decides whether it may block when it blocks: it traps only
+      // if none of its instance's threads is ready (see `beginSyncCall`).
       mayBlock() { return this.isAsync() || this.isManualAsync() || this.isResolvedState() || this.#funcTypeIsAsync }
       // (an async-typed function may block however it was lifted)
       setFuncTypeIsAsync(v) { this.#funcTypeIsAsync = v; }
+      
+      // Record that this task is a call of a non-async-typed guest function,
+      // in progress until the task resolves. Until then, only threads of its
+      // instance are scheduled, and a block with none of them ready traps
+      // (Canonical ABI `canon_lift`).
+      beginSyncCall() {
+        if (this.#syncCall || this.#funcTypeIsAsync || this.#componentIdx === -1 || this.isResolvedState()) {
+          return;
+        }
+        this.#syncCall = true;
+        getOrCreateAsyncState(this.#componentIdx).beginSyncCall(this);
+      }
+      // Tasks entered for host-side import handling are not guest calls.
+      #beginGuestSyncCall() {
+        if (this.#callingWasmExport) { this.beginSyncCall(); }
+      }
+      #endSyncCall() {
+        if (!this.#syncCall) { return; }
+        this.#syncCall = false;
+        getOrCreateAsyncState(this.#componentIdx).endSyncCall(this);
+      }
       // The interned result type of the task's function (checked by `task.return`)
       setReturnResultTypeIdx(v) { this.#returnResultTypeIdx = v; }
       returnResultTypeIdx() { return this.#returnResultTypeIdx; }
@@ -2513,7 +2944,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             cstate.exclusiveLock(this.#id);
           } else {
             // A host-called sync export arriving while another
-            // task's slice holds the lock: synchronous entry
+            // task's turn holds the lock: synchronous entry
             // cannot wait, and historically this entry silently
             // stole the hold. Run without the lock instead --
             // the holder's bookkeeping stays intact and its
@@ -2525,6 +2956,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             });
           }
         }
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return true;
       }
       
@@ -2539,17 +2972,16 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         const cstate = getOrCreateAsyncState(this.#componentIdx);
-        if (this.isSync()) {
+        if (!this.#isAsyncEntry()) {
           this.#entered = true;
+          this.#indexImplicitThread();
+          this.#beginGuestSyncCall();
           return true;
         }
-        if (cstate.hasBackpressure()) { return null; }
-        // Entries already queued for this instance go first.
-        if (cstate.hasPendingAdmissions()) { return null; }
-        if (this.needsExclusiveLock()) {
-          if (cstate.isExclusivelyLocked()) { return null; }
-          cstate.exclusiveLock(this.#id);
-        }
+        // Canonical ABI `Task.enter_implicit_thread`: while other tasks
+        // wait to enter, a new entry waits at least once as well.
+        if (cstate.numWaitingToEnter() > 0 || !this.#mayEnter(cstate)) { return null; }
+        if (this.needsExclusiveLock()) { cstate.exclusiveLock(this.#id); }
         
         if (this.deliverPendingCancel({ cancellable: true })) {
           cstate.exclusiveRelease(this.#id);
@@ -2558,6 +2990,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         this.#entered = true;
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return true;
       }
       
@@ -2617,94 +3051,120 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // NOTE: concurrent task lifetimes within one component instance are
         // permitted by the Component Model: entry is governed by the
         // backpressure and exclusive-lock checks below (the lock is held per
-        // execution slice, not for the task's lifetime).
+        // execution turn, not for the task's lifetime).
         //
         // Serializing entire task lifetimes here (the former "execution slot" queue)
         // deadlocks pipelines where a parked long-lived task's progress depends on a
         // later entry into the same component.
         
-        // If a task is synchronous then we can avoid component-relevant
-        // tracking and immediately enter.
-        if (this.isSync()) {
+        // Calls to sync-typed functions are not subject to backpressure or
+        // the exclusive lock, and enter immediately.
+        if (!this.#isAsyncEntry()) {
           this.#entered = true;
-          
-          // TODO(breaking): remove once manually-specifying async fns is removed
-          // It is currently possible for an actually sync export to be specified
-          // as async via JSPI
-          if (this.#isManualAsync) {
-            if (this.needsExclusiveLock()) { await cstate.acquireExclusiveLock(this.#id); }
-          }
-          
+          this.#indexImplicitThread();
+          this.#beginGuestSyncCall();
           return this.#entered;
         }
         
-        // Enter in the order the calls were made: queue behind every
-        // earlier entry into this instance, whatever it waits for.
-        const ticket = cstate.takeAdmissionTicket(this.#id);
-        this.#admissionTicket = ticket;
         let entered = false;
         try {
-          entered = await this.#enterQueued(cstate, ticket);
+          entered = await this.#enterImplicitThread(cstate);
           return entered;
         } finally {
-          // An entered task keeps the slot until its first slice ends
-          // (`endFirstSlice`): the next call is admitted once this one
-          // returned, blocked or trapped, as `Store.invoke` runs a call.
-          if (!entered) { this.endFirstSlice(); }
+          if (!entered) { this.endInitialInvocation(); }
         }
       }
       
-      // The first slice of this task ended (it returned, blocked or trapped):
+      // The initial invocation of this task ended (it returned, blocked or trapped):
       // the next entry into the instance may be admitted (Canonical ABI
       // `Store.invoke` runs a call until it first blocks or returns).
-      endFirstSlice() {
-        const ticket = this.#admissionTicket;
-        if (ticket === null) { return; }
-        this.#admissionTicket = null;
-        getOrCreateAsyncState(this.#componentIdx).releaseAdmissionTicket(ticket);
+      endInitialInvocation() {
+        if (!this.#holdsEntrySlot) { return; }
+        this.#holdsEntrySlot = false;
+        getOrCreateAsyncState(this.#componentIdx).endEntry(this.#id);
       }
       
-      async #enterQueued(cstate, ticket) {
-        await cstate.waitForAdmissionTurn(ticket);
-        // Cancelled before it started while it was queued: the task was
-        // retired already and must not park in a wait as a dead entry.
+      // The task's thread blocked: its initial invocation is over, and so is the
+      // initial invocation of each caller that waits on it through a synchronous
+      // lowering, since that caller's thread blocks with it (Canonical ABI
+      // `canon_lower`, whose synchronous caller waits once the callee's
+      // thread has blocked).
+      endInitialInvocationOnBlock() {
+        let task = this;
+        for (;;) {
+          task.endInitialInvocation();
+          const subtask = task.getParentSubtask();
+          if (subtask === null || subtask === undefined || subtask.isAsync) { return; }
+          task = subtask.getParentTask();
+        }
+      }
+      
+      // Whether entry into this task's instance is subject to backpressure
+      // and, when the task needs it, the exclusive lock. In the Canonical ABI
+      // (`Task.enter_implicit_thread`) that is decided by the callee's
+      // function type alone, not by how the caller lowered the call.
+      #isAsyncEntry() {
+        return this.#componentIdx !== -1 && this.#callingWasmExport && this.#funcTypeIsAsync;
+      }
+      
+      // The condition an entering task waits for (Canonical ABI
+      // `has_backpressure`), plus jco's entry slot (see `beginEntry`). A
+      // stackful task does not need the exclusive lock, so it does not wait
+      // for it.
+      #mayEnter(cstate) {
+        if (cstate.entrySlotBusy(this.#id) || cstate.hasBackpressure()) { return false; }
+        return !this.needsExclusiveLock() || !cstate.isExclusivelyLocked();
+      }
+      
+      // Canonical ABI `Task.enter_implicit_thread`. A task waits when it may
+      // not enter yet or other tasks are already waiting to; it then waits
+      // only for its own condition, so it is never held behind a waiting task
+      // that needs the exclusive lock when it does not need the lock itself.
+      async #enterImplicitThread(cstate) {
+        // A task held back only by jco's entry slot is not waiting to
+        // enter in the Canonical ABI's sense: the slot stands for the
+        // initial invocation of an entry the Canonical ABI would have run to
+        // completion already. It waits until the slot is offered to it, then
+        // checks its own condition like any other entry.
+        if (cstate.numWaitingToEnter() === 0 && cstate.entrySlotBusy(this.#id)) {
+          await cstate.waitForEntrySlot(this.#id);
+        }
+        try {
+          return await this.#enterImplicitThreadAfterSlotWait(cstate);
+        } finally {
+          // Entering takes up the offer; otherwise the slot passes on.
+          cstate.passEntrySlot(this.#id);
+        }
+      }
+      async #enterImplicitThreadAfterSlotWait(cstate) {
+        // Cancelled before it started while it waited to be offered the
+        // entry slot: the task was retired already and must not run.
         if (this.isResolvedState() || this.isCancelled()) { return false; }
-        
-        // Wait until there is no backpressure *and* the exclusive lock (if
-        // needed) is ours. Backpressure can be set while we wait for the
-        // lock (by the task holding it), so it's checked again once the lock
-        // is acquired, as the Canonical ABI's `enter_implicit_thread` waits
-        // for both together.
-        while (true) {
-          if (cstate.hasBackpressure()) {
-            cstate.addBackpressureWaiter();
-            
-            const result = await this.waitUntil({
-              readyFn: () => {
-                return !cstate.hasBackpressure();
-              },
-              cancellable: true,
-            });
-            
-            cstate.removeBackpressureWaiter();
-            
-            if (!result || this.isCancelled()) {
-              if (!this.isResolvedState()) { this.cancel(); }
-              return false;
-            }
+        let keepGoing = true;
+        if (cstate.numWaitingToEnter() > 0 || !this.#mayEnter(cstate)) {
+          // This task waits through the scheduler, so other entries
+          // may take the slot meanwhile.
+          cstate.passEntrySlot(this.#id);
+          cstate.addWaitingToEnter();
+          try {
+            // Another entry may run between this task becoming ready and
+            // resuming, so the condition is checked again once resumed.
+            do {
+              keepGoing = await this.waitUntil({
+                readyFn: () => this.#mayEnter(cstate),
+                cancellable: true,
+              });
+            } while (keepGoing && !this.isResolvedState() && !this.isCancelled() && !this.#mayEnter(cstate));
+          } finally {
+            cstate.removeWaitingToEnter();
           }
-          
-          // Acquire the per-slice exclusive lock (FIFO-queued when
-          // contended); the first slice runs under this hold and the
-          // driver loop releases/re-acquires it per slice thereafter.
-          if (this.needsExclusiveLock()) {
-            await cstate.acquireExclusiveLock(this.#id);
-            if (cstate.hasBackpressure()) {
-              cstate.exclusiveRelease(this.#id);
-              continue;
-            }
+          // Cancelled before it started while it waited: the task was
+          // retired already.
+          if (this.isResolvedState() || this.isCancelled()) { return false; }
+          if (!keepGoing && this.#state === AsyncTask.State.CANCEL_DELIVERED) {
+            this.cancel();
+            return false;
           }
-          break;
         }
         
         // The store may have trapped (e.g. a deadlock was detected) while
@@ -2713,29 +3173,26 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         try {
           cstate.throwIfInterrupted();
         } catch (err) {
-          cstate.exclusiveRelease(this.#id);
           this.setErrored(err);
           return false;
         }
+        if (!keepGoing) { return false; }
         
-        // Cancellation-before-start may resolve this task while its
-        // queued lock acquisition is still pending. Acquiring the lock
-        // does not make the already-resolved task runnable again.
-        if (this.isResolvedState() || this.isCancelled()) {
-          cstate.exclusiveRelease(this.#id);
-          return false;
-        }
-        
-        // Cancellation can be requested while entry is waiting for
-        // backpressure or its exclusive lock. Do not execute the guest
-        // after acquiring a lock for a task that should no longer start.
+        // Cancellation can be requested while entry is waiting. Do not
+        // execute the guest for a task that should no longer start.
         if (this.deliverPendingCancel({ cancellable: true })) {
-          cstate.exclusiveRelease(this.#id);
           this.cancel();
           return false;
         }
         
+        // The initial invocation runs under this hold, and the driver loop
+        // releases and re-acquires it per turn thereafter.
+        if (this.needsExclusiveLock()) { cstate.exclusiveLock(this.#id); }
+        cstate.beginEntry(this.#id);
+        this.#holdsEntrySlot = true;
         this.#entered = true;
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return this.#entered;
       }
       
@@ -2743,6 +3200,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       isResolvedState() { return this.#state === AsyncTask.State.RESOLVED; }
       isResolved() { return this.#state === AsyncTask.State.RESOLVED; }
       isExited() { return this.#exited; }
+      hasEntered() { return this.#entered; }
       
       async waitUntil(opts) {
         const { readyFn, cancellable } = opts;
@@ -2861,7 +3319,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         : this.defaultThread();
         if (!thread || thread.task() !== this) { throw new Error('invalid current thread for wait'); }
         // Suspending a core Wasm stack retains the task's exclusive
-        // lock. Only a callback return releases it between slices.
+        // lock. Only a callback return releases it between turns.
         return thread.suspend({ ...opts, releaseLock: false });
       }
       
@@ -2933,7 +3391,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       cancel(args) {
         _debugLog('[AsyncTask#cancel()] args', { });
         if (this.taskState() !== AsyncTask.State.CANCEL_DELIVERED) {
-          throw new Error('`task.cancel` called by task which has not been cancelled');
+          throw new WebAssemblyRuntimeError('`task.cancel` called by task which has not been cancelled');
         }
         this.validateResourceBorrowScope();
         this.cancelled = true;
@@ -2942,9 +3400,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // host-driven rejection path (see `reject()`).
         this.onResolve(args?.error ?? null);
         this.#state = AsyncTask.State.RESOLVED;
+        this.#endSyncCall();
         // A task cancelled before entry has no driver loop that can
         // report its exit. Entered tasks notify after releasing their
-        // component slice in `exit()`.
+        // component turn in `exit()`.
         if (!this.#entered) { this.notifyProgress(); }
       }
       
@@ -2986,7 +3445,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
               subtaskID: this.#parentSubtask.id(),
             });
             const callerTask = this.#parentSubtask.getParentTask();
-            _withGlobalCurrentThreadMeta({
+            meta.returnFnResult = _withGlobalCurrentThreadMeta({
               taskID: callerTask.id(),
               threadID: meta.callerThreadID,
               componentIdx: callerTask.componentIdx(),
@@ -3076,6 +3535,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // TODO: do cleanup here to reset the machinery so we can run again?
         
         this.cancel({ error: taskErr });
+        
+        // A task whose threads all exited unresolved has no thread left to
+        // settle its completion on exit, so settle it here.
+        if (this.#exited && this.#threads.length === 0) {
+          this.#settleCompletionPromise();
+        }
       }
       
       resolve(results) {
@@ -3088,12 +3553,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         
         if (this.#state === AsyncTask.State.RESOLVED) {
           if (this.#errored !== null) { throw this.#errored; }
-          throw new Error(`(component [${this.#componentIdx}]) task [${this.#id}]  is already resolved (did you forget to wait for an import?)`);
+          throw new WebAssemblyRuntimeError("task has already resolved");
         }
         
         this.validateResourceBorrowScope();
         
         this.#state = AsyncTask.State.RESOLVED;
+        this.#endSyncCall();
         
         switch (results.length) {
           case 0:
@@ -3121,13 +3587,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           taskID: this.#id,
         });
         
-        this.endFirstSlice();
+        this.endInitialInvocation();
+        this.#endSyncCall();
         if (this.#exited)  { throw new Error("task has already exited"); }
         
         // Validate before publishing exit or running its handlers.
         // Otherwise a failed exit leaves #exited true, so the driver
         // cannot finish rejection cleanup and settle the host call.
-        this.#checkThreadExit();
         this.validateResourceBorrowScope();
         
         // Host (-1) tasks have no component instance (and so no async
@@ -3146,7 +3612,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         // Ownership-checked: releases only this task's own hold (a
-        // task exiting while another task's slice holds the lock no
+        // task exiting while another task's turn holds the lock no
         // longer clears the foreign hold).
         if (state) { state.exclusiveRelease(this.#id); }
         this.notifyProgress();
@@ -3173,18 +3639,23 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // calls from unrelated guest components would contend spuriously.
         if (this.#componentIdx === -1) { return false; }
         // Import-handler tasks (CallInterface) run host code nested
-        // inside the calling guest slice, which already holds the
-        // lock; only tasks that execute guest slices need it.
+        // inside the calling guest turn, which already holds the
+        // lock; only tasks that execute guest turns need it.
         if (!this.#callingWasmExport) { return false; }
         // Automatic backpressure only applies to async function
         // types. A sync-typed call may run ready callback threads
         // before returning, so holding this lock would deadlock it.
         if (!this.#funcTypeIsAsync) { return false; }
-        // A sync-lifted callee cannot be reentered until the whole
-        // stackful call returns. This is the Component Model's
-        // automatic-backpressure rule for async-lowered calls.
-        return !this.#isAsync || this.hasCallback() || this.#calleeIsAsync === false;
+        // Canonical ABI `Task.needs_exclusive`: a sync-lifted or
+        // callback-lifted callee needs the lock, a stackful one does not.
+        // This depends on the callee's lift options, not on how the caller
+        // lowered the call.
+        return !this.#liftIsAsync() || this.hasCallback();
       }
+      
+      // Whether the callee was lifted async. Tasks that are not told the
+      // lift options separately were created with them.
+      #liftIsAsync() { return this.#calleeIsAsync ?? this.#isAsync; }
       
       createSubtask(args) {
         _debugLog('[AsyncTask#createSubtask()] args', args);
@@ -3241,6 +3712,23 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
     }
     
+    function _recordTrap(componentIdx, err, convertsRangeErrors = false) {
+      // A built-in reading or writing guest memory past its end fails with a
+      // DataView RangeError: that is the Canonical ABI's out-of-bounds trap.
+      if (convertsRangeErrors && err instanceof RangeError) {
+        err = new WebAssemblyRuntimeError('out of bounds memory access');
+      }
+      if (err instanceof WebAssemblyRuntimeError) {
+        // (a trampoline without a static instance records against the
+        // component whose guest code is running)
+        const idx = componentIdx ?? CURRENT_TASK_META.current?.componentIdx;
+        if (idx !== undefined && idx !== null) {
+          getOrCreateAsyncState(idx).markTrapped(err);
+        }
+      }
+      return err;
+    }
+    
     class AsyncThread {
       static State = {
         // Explicitly spawned (`thread.new-indirect`) threads start
@@ -3256,14 +3744,17 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       // *not* per task, since a thread of one task may be
       // targeted (e.g. by `thread.resume-later`) by code
       // running in a different task of the same instance.
-      // Assigned post-construction by `Task#addThread()`, which
-      // is the only code allowed to insert into the instance's
+      // Assigned post-construction by `Task#addThread()`, or for an
+      // implicit thread that waits to enter, once its task enters; the
+      // task is the only code allowed to insert into the instance's
       // thread table.
       #id = null;
       #componentIdx;
       #task;
       #state;
       #startFn = null;
+      #implicit;
+      #awaitedCallee = null;
       storage = [0, 0];
       
       constructor (opts) {
@@ -3286,9 +3777,22 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         } else {
           this.#state = AsyncThread.State.RUNNING;
         }
+        this.#implicit = !opts.startFn;
       }
       
+      // Whether this is its task's implicit thread (not made by `thread.new-indirect`).
+      isImplicit() { return this.#implicit; }
+      
+      // The callee task this thread waits on through a synchronous lowering.
+      // Until the callee settles, the thread is blocked on it (Canonical ABI
+      // `canon_lower`), even though its stack waits on the callee rather than
+      // in the scheduler.
+      awaitedCallee() { return this.#awaitedCallee; }
+      setAwaitedCallee(task) { this.#awaitedCallee = task; }
+      
       id() { return this.#id; }
+      // Whether the thread has been given its index in the instance's thread table.
+      hasIndex() { return this.#id !== null; }
       setId(id) {
         if (this.#id !== null) { throw new Error('thread id can only be assigned once'); }
         this.#id = id;
@@ -3310,7 +3814,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       async suspend(opts) {
         const cstate = getOrCreateAsyncState(this.#componentIdx);
         const task = this.#task;
-        task.endFirstSlice();
+        task.endInitialInvocationOnBlock();
         task.settleCompletion();
         const { cancellable, readyFn, releaseLock = false } = opts;
         if (task.deliverPendingCancel({ cancellable })) { return false; }
@@ -3388,6 +3892,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         getCalleeParamsFn,
         resultPtr,
         callingWasmExport,
+        indexOnEntry,
       } = args;
       if (componentIdx === undefined || componentIdx === null) {
         throw new Error('missing/invalid component instance index while starting task');
@@ -3415,11 +3920,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       // Every task starts with a single implicit thread, registered
       // the same way as explicitly spawned ones (`thread.new-indirect`):
-      // `addThread` assigns its real, instance-scoped id.
+      // `addThread` assigns its real, instance-scoped id, unless the
+      // thread is to be indexed once the task enters.
       const newThread = newTask.addThread(new AsyncThread({
         componentIdx,
         task: newTask,
-      }));
+      }), { indexOnEntry });
       const newThreadID = newThread.id();
       
       // NOTE: do not track host tasks
@@ -3768,7 +4274,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       if (ctx.useDirectParams) {
         if (ctx.params.length === 0) { throw new Error('expected at least a single i32 argument'); }
-        val = ctx.params[0];
+        val = ctx.params[0] & 0xff;
         ctx.params = ctx.params.slice(1);
         return [val, ctx];
       }
@@ -3792,7 +4298,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       if (ctx.useDirectParams) {
         if (ctx.params.length === 0) { throw new Error('expected at least a single i32 argument'); }
-        val = ctx.params[0];
+        val = ctx.params[0] & 0xffff;
         ctx.params = ctx.params.slice(1);
         return [val, ctx];
       }
@@ -4155,8 +4661,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         let val;
         if (typedArray !== undefined && (isLE || elemSize32 === 1)) {
           // A list of numbers is its elements' bytes as they are in memory.
+          // Slicing a view copies short lists faster than slicing the buffer,
+          // and the copy is unshared even when the memory is shared.
           ctx.storagePtr = dataPtr + len * elemSize32;
-          val = new typedArray(ctx.memory.buffer.slice(dataPtr, ctx.storagePtr));
+          val = new typedArray(ctx.memory.buffer, dataPtr, len).slice();
         } else {
           val = [];
           for (var i = 0; i < len; i++) {
@@ -4802,7 +5310,9 @@ function _whenIdle() {
   return new Promise((resolve) => { STORE_ASYNC_STATE.idleWaiters.add(resolve); });
 }
 
-function _trackHostOperation(operation) {
+// `componentIdx` is the instance the operation is for, if known: the one
+// whose threads its completion may make ready.
+function _trackHostOperation(operation, componentIdx) {
   if (STORE_TRAP.stopped) { throw STORE_TRAP.error; }
   const result = operation();
   if (result === null ||
@@ -4813,6 +5323,10 @@ function _trackHostOperation(operation) {
   }
   
   STORE_ASYNC_STATE.pendingHostOperations++;
+  const owner = componentIdx ?? -1;
+  // (allocated on first use, so a store without host work pays nothing for it)
+  const byComponent = (STORE_ASYNC_STATE.hostOperationsByComponent ??= new Map());
+  byComponent.set(owner, (byComponent.get(owner) ?? 0) + 1);
   let rejectStopped;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; });
   STORE_TRAP.stopWaiters.add(rejectStopped);
@@ -4820,6 +5334,8 @@ function _trackHostOperation(operation) {
   const tracked = Promise.race([result, stopped]).finally(() => {
     STORE_TRAP.stopWaiters.delete(rejectStopped);
     STORE_ASYNC_STATE.pendingHostOperations--;
+    const remaining = (byComponent.get(owner) ?? 0) - 1;
+    if (remaining > 0) { byComponent.set(owner, remaining); } else { byComponent.delete(owner); }
     if (STORE_ASYNC_STATE.pendingHostOperations < 0) {
       throw new Error('negative pending host operation count');
     }
@@ -4924,20 +5440,73 @@ function _suspendingImport(componentIdx, fn, syncOnly = false, switchesTask = fa
       return result;
     }
     
-    return (async () => {
-      try {
-        const result = await fn.apply(null, args);
-        // The instance trapped while this stack was suspended: it
-        // must not resume into guest code (Canonical ABI).
-        getOrCreateAsyncState(componentIdx).throwIfInterrupted();
-        return result;
-      } catch (err) {
-        throw _recordTrap(componentIdx, err, convertsRangeErrors);
-      } finally {
+    // A built-in that traps before blocking traps the calling stack at
+    // once, rather than suspending it with a rejected promise that lets
+    // the caller of a not-yet-blocked callee carry on first.
+    let started;
+    try {
+      started = fn.apply(null, args);
+    } catch (err) {
+      CURRENT_TASK_META[componentIdx] = saved;
+      if (!switchesTask) { CURRENT_TASK_META.current = saved; }
+      throw _recordTrap(componentIdx, err, convertsRangeErrors);
+    }
+    
+    // A host import that returns a promise blocks the calling thread.
+    const state = getOrCreateAsyncState(componentIdx);
+    if (callsHost && started !== null && typeof started === 'object' && typeof started.then === 'function') {
+      savedThread?.task.endInitialInvocationOnBlock();
+    }
+    // A result that is not a promise still suspends, as JSPI scheduling expects.
+    const settled = (async () => started)();
+    
+    // The suspended stack resumes in a later job than the one which
+    // settles the promise returned here. The registers must still name
+    // this stack's task when it does, so stacks resume one at a time.
+    let resolveResumption;
+    let rejectResumption;
+    const resumption = new Promise((resolve, reject) => {
+      resolveResumption = resolve;
+      rejectResumption = reject;
+    });
+    
+    // Restore this stack's task and let the stack resume, once every
+    // stack resumed before it has run. Were two stacks released in the
+    // same turn, the second would restore its task before the first had
+    // continued, and the first would run as the second's task.
+    const resume = (deliver) => {
+      const previous = CURRENT_TASK_META.resumed ?? Promise.resolve();
+      CURRENT_TASK_META.resumed = previous.then(() => {
         CURRENT_TASK_META[componentIdx] = saved;
         if (!switchesTask) { CURRENT_TASK_META.current = saved; }
-      }
-    })();
+        try {
+          resolveResumption(deliver());
+        } catch (err) {
+          rejectResumption(_recordTrap(componentIdx, err, convertsRangeErrors));
+        }
+        // The engine reacts to the promise before this does, so the stack
+        // has run until it suspended again or returned by the time this
+        // settles.
+        return resumption.then(() => {}, () => {});
+      });
+    };
+    
+    // Resume once no sync call into another instance holds this
+    // stack back.
+    const release = (deliver) => {
+      state.resumeWhenNotHeld(savedThread?.task, () => resume(deliver));
+    };
+    
+    settled.then(
+    (result) => release(() => {
+      // The instance trapped while this stack was suspended: it
+      // must not resume into guest code (Canonical ABI).
+      state.throwIfInterrupted();
+      return result;
+    }),
+    (err) => release(() => { throw err; }),
+    );
+    return resumption;
   };
 }
 
@@ -5181,7 +5750,7 @@ let gen= (function* _initGenerator () {
   let exports0;
   
   const _trampoline0 = function() {
-    _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-u64"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-u64"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5194,7 +5763,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getRandomU64',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5232,12 +5801,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getRandomU64()),
+        fn: () => _trackHostOperation(() => getRandomU64(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5251,21 +5820,22 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-u64"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-u64"][Instruction::Return]', {
       funcName: 'get-random-u64',
       paramCount: 1,
       async: false,
       postReturn: false
     });
-    task.resolve([toUint64(ret)]);
+    const taskResult0 = toUint64(ret);
+    task.resolve([taskResult0]);
     task.exit();
-    return toUint64(ret);
+    return taskResult0;
   }
   _trampoline0.fnName = 'wasi:random/random@0.2.3#getRandomU64';
   let exports1;
   
   const _trampoline8 = function() {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="resolution"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="resolution"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5278,7 +5848,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'resolution',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5316,12 +5886,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => resolution()),
+        fn: () => _trackHostOperation(() => resolution(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5335,20 +5905,21 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="resolution"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="resolution"][Instruction::Return]', {
       funcName: 'resolution',
       paramCount: 1,
       async: false,
       postReturn: false
     });
-    task.resolve([toUint64(ret)]);
+    const taskResult0 = toUint64(ret);
+    task.resolve([taskResult0]);
     task.exit();
-    return toUint64(ret);
+    return taskResult0;
   }
   _trampoline8.fnName = 'wasi:clocks/monotonic-clock@0.2.3#resolution';
   
   const _trampoline9 = function() {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="now"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="now"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5361,7 +5932,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'now',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5399,12 +5970,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => now()),
+        fn: () => _trackHostOperation(() => now(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5418,35 +5989,36 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="now"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="now"][Instruction::Return]', {
       funcName: 'now',
       paramCount: 1,
       async: false,
       postReturn: false
     });
-    task.resolve([toUint64(ret)]);
+    const taskResult0 = toUint64(ret);
+    task.resolve([taskResult0]);
     task.exit();
-    return toUint64(ret);
+    return taskResult0;
   }
   _trampoline9.fnName = 'wasi:clocks/monotonic-clock@0.2.3#now';
-  
   const handleTable2 = [T_FLAG, 0];
   handleTable2._createdReps = new Set();
   handleTable2._componentIdx = 0;
+  handleTable2._resourceKind = 'host-defined resource';
   
-  
-  const captureTable2= new Map();
+  const captureTable2 = new Map();
   let captureCnt2= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable2, captures: captureTable2 });
   HANDLE_TABLES[2] = handleTable2;
-  
   const handleTable1 = [T_FLAG, 0];
   handleTable1._createdReps = new Set();
   handleTable1._componentIdx = 0;
+  handleTable1._resourceKind = 'host-defined resource';
+  handleTable1._resourcePeers = handleTable2._resourcePeers ??= [handleTable2];
+  handleTable1._resourcePeers.push(handleTable1);
   
-  
-  const captureTable1= new Map();
+  const captureTable1 = new Map();
   let captureCnt1= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable1, captures: captureTable1 });
@@ -5455,16 +6027,17 @@ let gen= (function* _initGenerator () {
   const _trampoline13 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable2, handle1).rep;
     var rsc0 = captureTable2.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(InputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5477,7 +6050,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5515,12 +6088,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5552,12 +6125,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt1) >>> 0;
       captureTable1.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable1, rep);
     }
     
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.subscribe"][Instruction::Return]', {
       funcName: '[method]input-stream.subscribe',
       paramCount: 1,
       async: false,
@@ -5568,13 +6142,14 @@ let gen= (function* _initGenerator () {
     return handle3;
   }
   _trampoline13.fnName = 'wasi:io/streams@0.2.3#subscribe';
-  
   const handleTable3 = [T_FLAG, 0];
   handleTable3._createdReps = new Set();
   handleTable3._componentIdx = 0;
+  handleTable3._resourceKind = 'host-defined resource';
+  handleTable3._resourcePeers = handleTable1._resourcePeers ??= [handleTable1];
+  handleTable3._resourcePeers.push(handleTable3);
   
-  
-  const captureTable3= new Map();
+  const captureTable3 = new Map();
   let captureCnt3= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable3, captures: captureTable3 });
@@ -5583,16 +6158,17 @@ let gen= (function* _initGenerator () {
   const _trampoline14 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
     var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5605,7 +6181,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5643,12 +6219,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5680,12 +6256,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt1) >>> 0;
       captureTable1.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable1, rep);
     }
     
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.subscribe"][Instruction::Return]', {
       funcName: '[method]output-stream.subscribe',
       paramCount: 1,
       async: false,
@@ -5698,7 +6275,7 @@ let gen= (function* _initGenerator () {
   _trampoline14.fnName = 'wasi:io/streams@0.2.3#subscribe';
   
   const _trampoline15 = _maybeSyncGenerator(function*(arg0) {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-duration"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-duration"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5711,7 +6288,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribeDuration',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5743,7 +6320,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -5763,12 +6340,12 @@ let gen= (function* _initGenerator () {
           const hostRet = subscribeDuration(BigInt.asUintN(64, BigInt(arg0)));
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5790,12 +6367,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt1) >>> 0;
       captureTable1.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable1, rep);
     }
     
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-duration"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-duration"][Instruction::Return]', {
       funcName: 'subscribe-duration',
       paramCount: 1,
       async: false,
@@ -5809,7 +6387,7 @@ let gen= (function* _initGenerator () {
   _trampoline15.manuallyAsync = true;
   
   const _trampoline16 = _maybeSyncGenerator(function*(arg0) {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-instant"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-instant"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5822,7 +6400,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribeInstant',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5854,7 +6432,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -5874,12 +6452,12 @@ let gen= (function* _initGenerator () {
           const hostRet = subscribeInstant(BigInt.asUintN(64, BigInt(arg0)));
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5901,12 +6479,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt1) >>> 0;
       captureTable1.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable1, rep);
     }
     
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-instant"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.3", function="subscribe-instant"][Instruction::Return]', {
       funcName: 'subscribe-instant',
       paramCount: 1,
       async: false,
@@ -5920,7 +6499,7 @@ let gen= (function* _initGenerator () {
   _trampoline16.manuallyAsync = true;
   
   const _trampoline17 = function() {
-    _debugLog('[iface="wasi:cli/stderr@0.2.3", function="get-stderr"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stderr@0.2.3", function="get-stderr"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5933,7 +6512,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStderr',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5971,12 +6550,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStderr()),
+        fn: () => _trackHostOperation(() => getStderr(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5998,12 +6577,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt3) >>> 0;
       captureTable3.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable3, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stderr@0.2.3", function="get-stderr"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stderr@0.2.3", function="get-stderr"][Instruction::Return]', {
       funcName: 'get-stderr',
       paramCount: 1,
       async: false,
@@ -6016,7 +6596,7 @@ let gen= (function* _initGenerator () {
   _trampoline17.fnName = 'wasi:cli/stderr@0.2.3#getStderr';
   
   const _trampoline20 = function() {
-    _debugLog('[iface="wasi:cli/stdin@0.2.3", function="get-stdin"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stdin@0.2.3", function="get-stdin"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6029,7 +6609,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStdin',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6067,12 +6647,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStdin()),
+        fn: () => _trackHostOperation(() => getStdin(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6094,12 +6674,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt2) >>> 0;
       captureTable2.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable2, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stdin@0.2.3", function="get-stdin"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stdin@0.2.3", function="get-stdin"][Instruction::Return]', {
       funcName: 'get-stdin',
       paramCount: 1,
       async: false,
@@ -6112,7 +6693,7 @@ let gen= (function* _initGenerator () {
   _trampoline20.fnName = 'wasi:cli/stdin@0.2.3#getStdin';
   
   const _trampoline21 = function() {
-    _debugLog('[iface="wasi:cli/stdout@0.2.3", function="get-stdout"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stdout@0.2.3", function="get-stdout"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6125,7 +6706,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStdout',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6163,12 +6744,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStdout()),
+        fn: () => _trackHostOperation(() => getStdout(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6190,12 +6771,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt3) >>> 0;
       captureTable3.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable3, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stdout@0.2.3", function="get-stdout"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stdout@0.2.3", function="get-stdout"][Instruction::Return]', {
       funcName: 'get-stdout',
       paramCount: 1,
       async: false,
@@ -6228,7 +6810,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for expected');
       }
     }
-    _debugLog('[iface="wasi:cli/exit@0.2.3", function="exit"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.3", function="exit"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6241,7 +6823,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'exit',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6279,12 +6861,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => exit(variant0)),
+        fn: () => _trackHostOperation(() => exit(variant0), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6298,7 +6880,7 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:cli/exit@0.2.3", function="exit"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.3", function="exit"][Instruction::Return]', {
       funcName: 'exit',
       paramCount: 0,
       async: false,
@@ -6314,7 +6896,7 @@ let gen= (function* _initGenerator () {
   let realloc0Async;
   
   const _trampoline23 = function(arg0) {
-    _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-arguments"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-arguments"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6327,7 +6909,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getArguments',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6365,12 +6947,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getArguments()),
+        fn: () => _trackHostOperation(() => getArguments(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6386,67 +6968,18 @@ let gen= (function* _initGenerator () {
     getOrCreateAsyncState(0).throwIfInterrupted();
     var vec1 = ret;
     var len1 = vec1.length;
-    var result1 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len1 * 8);
-    
-    result1>>>= 0;
-    if (result1 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result1 > memory0.buffer.byteLength || len1 > Math.floor((memory0.buffer.byteLength - result1) / 8)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var result1 = realloc0(0, 0, 4, len1 * 8);
+    result1 >>>= 0;
+    if (result1 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result1;
+      if (remaining < 0 || len1 > Math.floor(remaining / 8)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     if (result1 < 0 || len1 < 0 || len1 > 33554431 || result1 > memory0.buffer.byteLength || len1 > Math.floor((memory0.buffer.byteLength - result1) / 8)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec1.length; i++) {
+    for (let i = 0; i < len1; i++) {
       const e = vec1[i];
       const base = result1 + i * 8;
-      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
       var ptr0= encodeRes.ptr;
       var len0 = encodeRes.len;
       
@@ -6455,7 +6988,7 @@ let gen= (function* _initGenerator () {
     }
     dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len1, true);
     dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result1, true);
-    _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-arguments"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-arguments"][Instruction::Return]', {
       funcName: 'get-arguments',
       paramCount: 0,
       async: false,
@@ -6467,7 +7000,7 @@ let gen= (function* _initGenerator () {
   _trampoline23.fnName = 'wasi:cli/environment@0.2.3#getArguments';
   
   const _trampoline24 = function(arg0) {
-    _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-environment"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-environment"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6480,7 +7013,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getEnvironment',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6518,12 +7051,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getEnvironment()),
+        fn: () => _trackHostOperation(() => getEnvironment(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6539,99 +7072,26 @@ let gen= (function* _initGenerator () {
     getOrCreateAsyncState(0).throwIfInterrupted();
     var vec3 = ret;
     var len3 = vec3.length;
-    var result3 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len3 * 16);
-    
-    result3>>>= 0;
-    if (result3 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 16)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var result3 = realloc0(0, 0, 4, len3 * 16);
+    result3 >>>= 0;
+    if (result3 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result3;
+      if (remaining < 0 || len3 > Math.floor(remaining / 16)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     if (result3 < 0 || len3 < 0 || len3 > 16777215 || result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 16)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec3.length; i++) {
+    for (let i = 0; i < len3; i++) {
       const e = vec3[i];
       const base = result3 + i * 16;var [tuple0_0, tuple0_1] = e;
       
-      var encodeRes = _utf8AllocateAndEncode(tuple0_0, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(tuple0_0, realloc0, memory0);
       var ptr1= encodeRes.ptr;
       var len1 = encodeRes.len;
       
       dataView(memory0).setUint32((base) + 4, len1, true);
       dataView(memory0).setUint32((base) + 0, ptr1, true);
       
-      var encodeRes = _utf8AllocateAndEncode(tuple0_1, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(tuple0_1, realloc0, memory0);
       var ptr2= encodeRes.ptr;
       var len2 = encodeRes.len;
       
@@ -6640,7 +7100,7 @@ let gen= (function* _initGenerator () {
     }
     dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len3, true);
     dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result3, true);
-    _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-environment"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.3", function="get-environment"][Instruction::Return]', {
       funcName: 'get-environment',
       paramCount: 0,
       async: false,
@@ -6652,7 +7112,7 @@ let gen= (function* _initGenerator () {
   _trampoline24.fnName = 'wasi:cli/environment@0.2.3#getEnvironment';
   
   const _trampoline25 = function(arg0) {
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="resolution"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="resolution"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6665,7 +7125,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'resolution$1',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6703,12 +7163,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => resolution$1()),
+        fn: () => _trackHostOperation(() => resolution$1(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6725,7 +7185,7 @@ let gen= (function* _initGenerator () {
     var {seconds: v0_0, nanoseconds: v0_1 } = ret;
     dataView(memory0).setBigInt64(((arg0 >>> 0)) + 0, toUint64(v0_0), true);
     dataView(memory0).setInt32(((arg0 >>> 0)) + 8, toUint32(v0_1), true);
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="resolution"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="resolution"][Instruction::Return]', {
       funcName: 'resolution',
       paramCount: 0,
       async: false,
@@ -6737,7 +7197,7 @@ let gen= (function* _initGenerator () {
   _trampoline25.fnName = 'wasi:clocks/wall-clock@0.2.3#resolution$1';
   
   const _trampoline26 = function(arg0) {
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="now"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="now"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6750,7 +7210,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'now$1',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6788,12 +7248,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => now$1()),
+        fn: () => _trackHostOperation(() => now$1(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6810,7 +7270,7 @@ let gen= (function* _initGenerator () {
     var {seconds: v0_0, nanoseconds: v0_1 } = ret;
     dataView(memory0).setBigInt64(((arg0 >>> 0)) + 0, toUint64(v0_0), true);
     dataView(memory0).setInt32(((arg0 >>> 0)) + 8, toUint32(v0_1), true);
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="now"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.3", function="now"][Instruction::Return]', {
       funcName: 'now',
       paramCount: 0,
       async: false,
@@ -6820,13 +7280,14 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline26.fnName = 'wasi:clocks/wall-clock@0.2.3#now$1';
-  
   const handleTable6 = [T_FLAG, 0];
   handleTable6._createdReps = new Set();
   handleTable6._componentIdx = 0;
+  handleTable6._resourceKind = 'host-defined resource';
+  handleTable6._resourcePeers = handleTable1._resourcePeers ??= [handleTable1];
+  handleTable6._resourcePeers.push(handleTable6);
   
-  
-  const captureTable6= new Map();
+  const captureTable6 = new Map();
   let captureCnt6= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable6, captures: captureTable6 });
@@ -6835,12 +7296,13 @@ let gen= (function* _initGenerator () {
   const _trampoline27 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
@@ -6874,7 +7336,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid discriminant specified for Advice');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.advise"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.advise"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6887,7 +7349,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'advise',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -6919,7 +7381,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -6938,7 +7400,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.advise(BigInt.asUintN(64, BigInt(arg1)), BigInt.asUintN(64, BigInt(arg2)), enum3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -7135,11 +7597,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.advise"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.advise"][Instruction::Return]', {
       funcName: '[method]descriptor.advise',
       paramCount: 0,
       async: false,
@@ -7154,16 +7616,17 @@ let gen= (function* _initGenerator () {
   const _trampoline28 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync-data"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync-data"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7176,7 +7639,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'syncData',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -7213,7 +7676,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.syncData()),
+        fn: () => _trackHostOperation(() => rsc0.syncData(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -7410,11 +7873,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync-data"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync-data"][Instruction::Return]', {
       funcName: '[method]descriptor.sync-data',
       paramCount: 0,
       async: false,
@@ -7428,16 +7891,17 @@ let gen= (function* _initGenerator () {
   const _trampoline29 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-flags"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-flags"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7450,7 +7914,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getFlags',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -7487,7 +7951,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.getFlags()),
+        fn: () => _trackHostOperation(() => rsc0.getFlags(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -7691,11 +8155,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-flags"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-flags"][Instruction::Return]', {
       funcName: '[method]descriptor.get-flags',
       paramCount: 0,
       async: false,
@@ -7709,16 +8173,17 @@ let gen= (function* _initGenerator () {
   const _trampoline30 = _maybeSyncGenerator(function*(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-size"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-size"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7731,7 +8196,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'setSize',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -7763,7 +8228,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -7782,7 +8247,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.setSize(BigInt.asUintN(64, BigInt(arg1)));
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -7979,11 +8444,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-size"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-size"][Instruction::Return]', {
       funcName: '[method]descriptor.set-size',
       paramCount: 0,
       async: false,
@@ -7998,12 +8463,13 @@ let gen= (function* _initGenerator () {
   const _trampoline31 = function(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
@@ -8063,7 +8529,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for NewTimestamp');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8076,7 +8542,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'setTimes',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8113,7 +8579,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.setTimes(variant3, variant4)),
+        fn: () => _trackHostOperation(() => rsc0.setTimes(variant3, variant4), 0),
       })
       ;
       ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
@@ -8310,11 +8776,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times"][Instruction::Return]', {
       funcName: '[method]descriptor.set-times',
       paramCount: 0,
       async: false,
@@ -8324,13 +8790,14 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline31.fnName = 'wasi:filesystem/types@0.2.3#setTimes';
-  
   const handleTable0 = [T_FLAG, 0];
   handleTable0._createdReps = new Set();
   handleTable0._componentIdx = 0;
+  handleTable0._resourceKind = 'host-defined resource';
+  handleTable0._resourcePeers = handleTable1._resourcePeers ??= [handleTable1];
+  handleTable0._resourcePeers.push(handleTable0);
   
-  
-  const captureTable0= new Map();
+  const captureTable0 = new Map();
   let captureCnt0= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable0, captures: captureTable0 });
@@ -8339,16 +8806,17 @@ let gen= (function* _initGenerator () {
   const _trampoline32 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable0[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable0, handle1).rep;
     var rsc0 = captureTable0.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Error$1.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="filesystem-error-code"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="filesystem-error-code"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8361,7 +8829,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'filesystemErrorCode',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -8399,12 +8867,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => filesystemErrorCode(rsc0)),
+        fn: () => _trackHostOperation(() => filesystemErrorCode(rsc0), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -8595,7 +9063,7 @@ let gen= (function* _initGenerator () {
       }
       dataView(memory0).setInt8(((arg1 >>> 0)) + 1, enum3, true);
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="filesystem-error-code"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="filesystem-error-code"][Instruction::Return]', {
       funcName: 'filesystem-error-code',
       paramCount: 0,
       async: false,
@@ -8605,13 +9073,14 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline32.fnName = 'wasi:filesystem/types@0.2.3#filesystemErrorCode';
-  
   const handleTable7 = [T_FLAG, 0];
   handleTable7._createdReps = new Set();
   handleTable7._componentIdx = 0;
+  handleTable7._resourceKind = 'host-defined resource';
+  handleTable7._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable7._resourcePeers.push(handleTable7);
   
-  
-  const captureTable7= new Map();
+  const captureTable7 = new Map();
   let captureCnt7= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable7, captures: captureTable7 });
@@ -8620,16 +9089,17 @@ let gen= (function* _initGenerator () {
   const _trampoline33 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-directory"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-directory"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8642,7 +9112,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'readDirectory',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8674,7 +9144,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -8693,7 +9163,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.readDirectory();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -8728,6 +9198,7 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt7) >>> 0;
           captureTable7.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable7, rep);
@@ -8904,11 +9375,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-directory"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-directory"][Instruction::Return]', {
       funcName: '[method]descriptor.read-directory',
       paramCount: 0,
       async: false,
@@ -8923,16 +9394,17 @@ let gen= (function* _initGenerator () {
   const _trampoline34 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable7[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable7, handle1).rep;
     var rsc0 = captureTable7.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(DirectoryEntryStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]directory-entry-stream.read-directory-entry"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]directory-entry-stream.read-directory-entry"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8945,7 +9417,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'readDirectoryEntry',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8982,7 +9454,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.readDirectoryEntry()),
+        fn: () => _trackHostOperation(() => rsc0.readDirectoryEntry(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -9061,31 +9533,7 @@ let gen= (function* _initGenerator () {
           }
           dataView(memory0).setInt8(((arg1 >>> 0)) + 8, enum5, true);
           
-          var encodeRes = _utf8AllocateAndEncode(v4_1, ((...args) => {
-            const state = getOrCreateAsyncState(0);
-            const previousMayLeave = state.mayLeave;
-            const meta = _getGlobalCurrentThreadMeta(0);
-            const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-            const previousStorage = thread?.storage;
-            if (thread) { thread.storage = [0, 0]; }
-            state.mayLeave = false;
-            const restore = () => {
-              state.mayLeave = previousMayLeave;
-              if (thread) { thread.storage = previousStorage; }
-            };
-            let result;
-            try {
-              result = realloc0(...args);
-            } catch (err) {
-              restore();
-              throw err;
-            }
-            if (result && typeof result.then === 'function') {
-              return Promise.resolve(result).finally(restore);
-            }
-            restore();
-            return result;
-          }), memory0);
+          var encodeRes = _utf8AllocateAndEncode(v4_1, realloc0, memory0);
           var ptr6= encodeRes.ptr;
           var len6 = encodeRes.len;
           
@@ -9262,11 +9710,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]directory-entry-stream.read-directory-entry"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]directory-entry-stream.read-directory-entry"][Instruction::Return]', {
       funcName: '[method]directory-entry-stream.read-directory-entry',
       paramCount: 0,
       async: false,
@@ -9280,16 +9728,17 @@ let gen= (function* _initGenerator () {
   const _trampoline35 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -9302,7 +9751,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'sync',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -9339,7 +9788,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.sync()),
+        fn: () => _trackHostOperation(() => rsc0.sync(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -9536,11 +9985,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.sync"][Instruction::Return]', {
       funcName: '[method]descriptor.sync',
       paramCount: 0,
       async: false,
@@ -9554,24 +10003,26 @@ let gen= (function* _initGenerator () {
   const _trampoline36 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.create-directory-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.create-directory-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -9584,7 +10035,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'createDirectoryAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -9616,7 +10067,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -9635,7 +10086,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.createDirectoryAt(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -9832,11 +10283,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.create-directory-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.create-directory-at"][Instruction::Return]', {
       funcName: '[method]descriptor.create-directory-at',
       paramCount: 0,
       async: false,
@@ -9851,30 +10302,29 @@ let gen= (function* _initGenerator () {
   const _trampoline37 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -9887,7 +10337,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'statAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -9919,7 +10369,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -9938,7 +10388,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.statAt(flags3, result4);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
@@ -10212,11 +10662,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant15, valueType: typeof variant15});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant15, valueType: typeof variant15});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat-at"][Instruction::Return]', {
       funcName: '[method]descriptor.stat-at',
       paramCount: 0,
       async: false,
@@ -10231,29 +10681,28 @@ let gen= (function* _initGenerator () {
   const _trampoline38 = function(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
     let variant5;
     switch (arg4) {
       case 0: {
@@ -10310,7 +10759,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for NewTimestamp');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times-at"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -10323,7 +10772,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'setTimesAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -10360,7 +10809,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.setTimesAt(flags3, result4, variant5, variant6)),
+        fn: () => _trackHostOperation(() => rsc0.setTimesAt(flags3, result4, variant5, variant6), 0),
       })
       ;
       ret = hostRet7 !== null && typeof hostRet7 === 'object' && (hostRet7.tag === 'ok' || hostRet7.tag === 'err')
@@ -10557,11 +11006,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.set-times-at"][Instruction::Return]', {
       funcName: '[method]descriptor.set-times-at',
       paramCount: 0,
       async: false,
@@ -10575,49 +11024,50 @@ let gen= (function* _initGenerator () {
   const _trampoline39 = function(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
     var handle6 = arg4;
     
-    var rep7 = handleTable6[(handle6 << 1) + 1] % T_OWN;
+    var rep7 = rscTableGet(handleTable6, handle6).rep;
     var rsc5 = captureTable6.get(rep7);
     if (!rsc5) {
       rsc5 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc5, symbolRscHandle, { writable: true, value: handle6});
       Object.defineProperty(rsc5, symbolRscRep, { writable: true, value: rep7});
+      
     }
     
     curResourceBorrows.push(rsc5);
     var ptr8 = (arg5 >>> 0) >>> 0;
     var len8 = arg6 >>> 0;
     
-    if (ptr8 > memory0.buffer.byteLength || len8 > Math.floor((memory0.buffer.byteLength - ptr8) / 1)) {
+    var buffer8 = memory0.buffer;
+    if (ptr8 + len8 * 1 > buffer8.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result8 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr8, len8));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.link-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result8 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer8, ptr8, len8));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.link-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -10630,7 +11080,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'linkAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -10667,7 +11117,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.linkAt(flags3, result4, rsc5, result8)),
+        fn: () => _trackHostOperation(() => rsc0.linkAt(flags3, result4, rsc5, result8), 0),
       })
       ;
       ret = hostRet9 !== null && typeof hostRet9 === 'object' && (hostRet9.tag === 'ok' || hostRet9.tag === 'err')
@@ -10864,11 +11314,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant11, valueType: typeof variant11});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant11, valueType: typeof variant11});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.link-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.link-at"][Instruction::Return]', {
       funcName: '[method]descriptor.link-at',
       paramCount: 0,
       async: false,
@@ -10882,41 +11332,34 @@ let gen= (function* _initGenerator () {
   const _trampoline40 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
-    if ((arg4 & 4294967280) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
     var flags5 = {
       create: Boolean(arg4 & 1),
       directory: Boolean(arg4 & 2),
       exclusive: Boolean(arg4 & 4),
       truncate: Boolean(arg4 & 8),
     };
-    if ((arg5 & 4294967232) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags6 = {
       read: Boolean(arg5 & 1),
       write: Boolean(arg5 & 2),
@@ -10925,7 +11368,7 @@ let gen= (function* _initGenerator () {
       requestedWriteSync: Boolean(arg5 & 16),
       mutateDirectory: Boolean(arg5 & 32),
     };
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.open-at"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.open-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -10938,7 +11381,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'openAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -10970,7 +11413,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -10989,7 +11432,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.openAt(flags3, result4, flags5, flags6);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet7 !== null && typeof hostRet7 === 'object' && (hostRet7.tag === 'ok' || hostRet7.tag === 'err')
@@ -11024,6 +11467,7 @@ let gen= (function* _initGenerator () {
         
         var handle8 = e[symbolRscHandle];
         if (!handle8) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt6) >>> 0;
           captureTable6.set(rep, e);
           handle8 = rscTableCreateOwn(handleTable6, rep);
@@ -11200,11 +11644,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.open-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.open-at"][Instruction::Return]', {
       funcName: '[method]descriptor.open-at',
       paramCount: 0,
       async: false,
@@ -11219,24 +11663,26 @@ let gen= (function* _initGenerator () {
   const _trampoline41 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.remove-directory-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.remove-directory-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -11249,7 +11695,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'removeDirectoryAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -11281,7 +11727,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -11300,7 +11746,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.removeDirectoryAt(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -11497,11 +11943,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.remove-directory-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.remove-directory-at"][Instruction::Return]', {
       funcName: '[method]descriptor.remove-directory-at',
       paramCount: 0,
       async: false,
@@ -11516,43 +11962,47 @@ let gen= (function* _initGenerator () {
   const _trampoline42 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
     var handle5 = arg3;
     
-    var rep6 = handleTable6[(handle5 << 1) + 1] % T_OWN;
+    var rep6 = rscTableGet(handleTable6, handle5).rep;
     var rsc4 = captureTable6.get(rep6);
     if (!rsc4) {
       rsc4 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc4, symbolRscHandle, { writable: true, value: handle5});
       Object.defineProperty(rsc4, symbolRscRep, { writable: true, value: rep6});
+      
     }
     
     curResourceBorrows.push(rsc4);
     var ptr7 = (arg4 >>> 0) >>> 0;
     var len7 = arg5 >>> 0;
     
-    if (ptr7 > memory0.buffer.byteLength || len7 > Math.floor((memory0.buffer.byteLength - ptr7) / 1)) {
+    var buffer7 = memory0.buffer;
+    if (ptr7 + len7 * 1 > buffer7.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result7 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr7, len7));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.rename-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result7 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer7, ptr7, len7));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.rename-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -11565,7 +12015,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'renameAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -11597,7 +12047,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -11616,7 +12066,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.renameAt(result3, rsc4, result7);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet8 !== null && typeof hostRet8 === 'object' && (hostRet8.tag === 'ok' || hostRet8.tag === 'err')
@@ -11813,11 +12263,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.rename-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.rename-at"][Instruction::Return]', {
       funcName: '[method]descriptor.rename-at',
       paramCount: 0,
       async: false,
@@ -11832,32 +12282,35 @@ let gen= (function* _initGenerator () {
   const _trampoline43 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4, arg5) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
     var ptr4 = (arg3 >>> 0) >>> 0;
     var len4 = arg4 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.symlink-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.symlink-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -11870,7 +12323,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'symlinkAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -11902,7 +12355,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -11921,7 +12374,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.symlinkAt(result3, result4);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
@@ -12118,11 +12571,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.symlink-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.symlink-at"][Instruction::Return]', {
       funcName: '[method]descriptor.symlink-at',
       paramCount: 0,
       async: false,
@@ -12137,24 +12590,26 @@ let gen= (function* _initGenerator () {
   const _trampoline44 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.unlink-file-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.unlink-file-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -12167,7 +12622,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'unlinkFileAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -12199,7 +12654,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -12218,7 +12673,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.unlinkFileAt(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -12415,11 +12870,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.unlink-file-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.unlink-file-at"][Instruction::Return]', {
       funcName: '[method]descriptor.unlink-file-at',
       paramCount: 0,
       async: false,
@@ -12434,16 +12889,17 @@ let gen= (function* _initGenerator () {
   const _trampoline45 = function(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -12456,7 +12912,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'readViaStream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -12493,7 +12949,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.readViaStream(BigInt.asUintN(64, BigInt(arg1)))),
+        fn: () => _trackHostOperation(() => rsc0.readViaStream(BigInt.asUintN(64, BigInt(arg1))), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -12528,6 +12984,7 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
           captureTable2.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable2, rep);
@@ -12704,11 +13161,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-via-stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.read-via-stream"][Instruction::Return]', {
       funcName: '[method]descriptor.read-via-stream',
       paramCount: 0,
       async: false,
@@ -12722,16 +13179,17 @@ let gen= (function* _initGenerator () {
   const _trampoline46 = function(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.write-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.write-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -12744,7 +13202,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'writeViaStream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -12781,7 +13239,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.writeViaStream(BigInt.asUintN(64, BigInt(arg1)))),
+        fn: () => _trackHostOperation(() => rsc0.writeViaStream(BigInt.asUintN(64, BigInt(arg1))), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -12816,6 +13274,7 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
           captureTable3.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable3, rep);
@@ -12992,11 +13451,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.write-via-stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.write-via-stream"][Instruction::Return]', {
       funcName: '[method]descriptor.write-via-stream',
       paramCount: 0,
       async: false,
@@ -13010,16 +13469,17 @@ let gen= (function* _initGenerator () {
   const _trampoline47 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.append-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.append-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -13032,7 +13492,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'appendViaStream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -13064,7 +13524,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -13083,7 +13543,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.appendViaStream();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -13118,6 +13578,7 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
           captureTable3.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable3, rep);
@@ -13294,11 +13755,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.append-via-stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.append-via-stream"][Instruction::Return]', {
       funcName: '[method]descriptor.append-via-stream',
       paramCount: 0,
       async: false,
@@ -13313,16 +13774,17 @@ let gen= (function* _initGenerator () {
   const _trampoline48 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-type"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-type"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -13335,7 +13797,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getType',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -13372,7 +13834,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.getType()),
+        fn: () => _trackHostOperation(() => rsc0.getType(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -13613,11 +14075,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-type"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.get-type"][Instruction::Return]', {
       funcName: '[method]descriptor.get-type',
       paramCount: 0,
       async: false,
@@ -13631,16 +14093,17 @@ let gen= (function* _initGenerator () {
   const _trampoline49 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -13653,7 +14116,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'stat',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -13685,7 +14148,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -13704,7 +14167,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.stat();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -13978,11 +14441,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.stat"][Instruction::Return]', {
       funcName: '[method]descriptor.stat',
       paramCount: 0,
       async: false,
@@ -13997,24 +14460,26 @@ let gen= (function* _initGenerator () {
   const _trampoline50 = function(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.readlink-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.readlink-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14027,7 +14492,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'readlinkAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -14064,7 +14529,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.readlinkAt(result3)),
+        fn: () => _trackHostOperation(() => rsc0.readlinkAt(result3), 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -14092,31 +14557,7 @@ let gen= (function* _initGenerator () {
         const e = variant7.val;
         dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
         
-        var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        }), memory0);
+        var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
         var ptr5= encodeRes.ptr;
         var len5 = encodeRes.len;
         
@@ -14292,11 +14733,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.readlink-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.readlink-at"][Instruction::Return]', {
       funcName: '[method]descriptor.readlink-at',
       paramCount: 0,
       async: false,
@@ -14310,16 +14751,17 @@ let gen= (function* _initGenerator () {
   const _trampoline51 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14332,7 +14774,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'metadataHash',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -14369,7 +14811,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.metadataHash()),
+        fn: () => _trackHostOperation(() => rsc0.metadataHash(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -14569,11 +15011,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash"][Instruction::Return]', {
       funcName: '[method]descriptor.metadata-hash',
       paramCount: 0,
       async: false,
@@ -14587,30 +15029,29 @@ let gen= (function* _initGenerator () {
   const _trampoline52 = function(arg0, arg1, arg2, arg3, arg4) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash-at"] [Instruction::CallInterface] (sync, @ enter)');
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14623,7 +15064,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'metadataHashAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -14660,7 +15101,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.metadataHashAt(flags3, result4)),
+        fn: () => _trackHostOperation(() => rsc0.metadataHashAt(flags3, result4), 0),
       })
       ;
       ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
@@ -14860,11 +15301,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant8, valueType: typeof variant8});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant8, valueType: typeof variant8});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.3", function="[method]descriptor.metadata-hash-at"][Instruction::Return]', {
       funcName: '[method]descriptor.metadata-hash-at',
       paramCount: 0,
       async: false,
@@ -14878,16 +15319,17 @@ let gen= (function* _initGenerator () {
   const _trampoline53 = function(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable2, handle1).rep;
     var rsc0 = captureTable2.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(InputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.read"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.read"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14900,7 +15342,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'read',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -14937,7 +15379,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.read(BigInt.asUintN(64, BigInt(arg1)))),
+        fn: () => _trackHostOperation(() => rsc0.read(BigInt.asUintN(64, BigInt(arg1))), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -14966,38 +15408,12 @@ let gen= (function* _initGenerator () {
         dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
         var val4 = e;
         var len4 = Array.isArray(val4) ? val4.length : val4.byteLength;
-        var ptr4 = ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        })(0, 0, 1, len4 * 1);
-        
-        ptr4>>>= 0;
-        if (ptr4 % 1 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-        if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
-          throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+        var ptr4 = realloc0(0, 0, 1, len4 * 1);
+        ptr4 >>>= 0;
+        {
+          const remaining = memory0.buffer.byteLength - ptr4;
+          if (remaining < 0 || len4 > remaining) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
         }
-        
         
         let valData4;
         const valLenBytes4 = len4 * 1;
@@ -15006,7 +15422,7 @@ let gen= (function* _initGenerator () {
           let offset = 0;
           const dv4 = new DataView(memory0.buffer);
           for (const v of val4) {
-            _requireValidNumericPrimitive.bind(null, 'u8')(v);
+            _requireValidNumericPrimitive('u8', v);
             dv4.setUint8(ptr4+ offset, v, true);
             offset += 1;
           }
@@ -15038,6 +15454,7 @@ let gen= (function* _initGenerator () {
             
             var handle5 = e[symbolRscHandle];
             if (!handle5) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle5 = rscTableCreateOwn(handleTable0, rep);
@@ -15058,11 +15475,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.read"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.read"][Instruction::Return]', {
       funcName: '[method]input-stream.read',
       paramCount: 0,
       async: false,
@@ -15076,16 +15493,17 @@ let gen= (function* _initGenerator () {
   const _trampoline54 = _maybeSyncGenerator(function*(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable2, handle1).rep;
     var rsc0 = captureTable2.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(InputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.blocking-read"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.blocking-read"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15098,7 +15516,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'blockingRead',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15130,7 +15548,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15149,7 +15567,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.blockingRead(BigInt.asUintN(64, BigInt(arg1)));
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15178,38 +15596,12 @@ let gen= (function* _initGenerator () {
         dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
         var val4 = e;
         var len4 = Array.isArray(val4) ? val4.length : val4.byteLength;
-        var ptr4 = ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        })(0, 0, 1, len4 * 1);
-        
-        ptr4>>>= 0;
-        if (ptr4 % 1 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-        if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
-          throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+        var ptr4 = realloc0(0, 0, 1, len4 * 1);
+        ptr4 >>>= 0;
+        {
+          const remaining = memory0.buffer.byteLength - ptr4;
+          if (remaining < 0 || len4 > remaining) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
         }
-        
         
         let valData4;
         const valLenBytes4 = len4 * 1;
@@ -15218,7 +15610,7 @@ let gen= (function* _initGenerator () {
           let offset = 0;
           const dv4 = new DataView(memory0.buffer);
           for (const v of val4) {
-            _requireValidNumericPrimitive.bind(null, 'u8')(v);
+            _requireValidNumericPrimitive('u8', v);
             dv4.setUint8(ptr4+ offset, v, true);
             offset += 1;
           }
@@ -15250,6 +15642,7 @@ let gen= (function* _initGenerator () {
             
             var handle5 = e[symbolRscHandle];
             if (!handle5) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle5 = rscTableCreateOwn(handleTable0, rep);
@@ -15270,11 +15663,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.blocking-read"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]input-stream.blocking-read"][Instruction::Return]', {
       funcName: '[method]input-stream.blocking-read',
       paramCount: 0,
       async: false,
@@ -15289,16 +15682,17 @@ let gen= (function* _initGenerator () {
   const _trampoline55 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
     var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.check-write"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.check-write"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15311,7 +15705,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'checkWrite',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15348,7 +15742,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.checkWrite()),
+        fn: () => _trackHostOperation(() => rsc0.checkWrite(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15395,6 +15789,7 @@ let gen= (function* _initGenerator () {
             
             var handle4 = e[symbolRscHandle];
             if (!handle4) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle4 = rscTableCreateOwn(handleTable0, rep);
@@ -15415,11 +15810,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.check-write"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.check-write"][Instruction::Return]', {
       funcName: '[method]output-stream.check-write',
       paramCount: 0,
       async: false,
@@ -15433,12 +15828,13 @@ let gen= (function* _initGenerator () {
   const _trampoline56 = function(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
     var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
@@ -15446,8 +15842,8 @@ let gen= (function* _initGenerator () {
     var len3 = arg2;
     if (ptr3 < 0 || len3 < 0 || len3 > 268435455 || ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
     if (ptr3 % 1 !== 0) throw new TypeError(`list pointer [${ptr3}] is not aligned to 1`);
-    var result3 = new Uint8Array(memory0.buffer.slice(ptr3, ptr3 + len3 * 1));
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.write"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = new Uint8Array(memory0.buffer, ptr3, len3).slice();
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.write"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15460,7 +15856,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'write',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15497,7 +15893,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.write(result3)),
+        fn: () => _trackHostOperation(() => rsc0.write(result3), 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -15543,6 +15939,7 @@ let gen= (function* _initGenerator () {
             
             var handle5 = e[symbolRscHandle];
             if (!handle5) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle5 = rscTableCreateOwn(handleTable0, rep);
@@ -15563,11 +15960,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.write"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.write"][Instruction::Return]', {
       funcName: '[method]output-stream.write',
       paramCount: 0,
       async: false,
@@ -15581,16 +15978,17 @@ let gen= (function* _initGenerator () {
   const _trampoline57 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
     var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-flush"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-flush"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15603,7 +16001,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'blockingFlush',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15635,7 +16033,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15654,7 +16052,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.blockingFlush();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15700,6 +16098,7 @@ let gen= (function* _initGenerator () {
             
             var handle4 = e[symbolRscHandle];
             if (!handle4) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle4 = rscTableCreateOwn(handleTable0, rep);
@@ -15720,11 +16119,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-flush"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-flush"][Instruction::Return]', {
       funcName: '[method]output-stream.blocking-flush',
       paramCount: 0,
       async: false,
@@ -15739,12 +16138,13 @@ let gen= (function* _initGenerator () {
   const _trampoline58 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
     
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
     var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
@@ -15752,8 +16152,8 @@ let gen= (function* _initGenerator () {
     var len3 = arg2;
     if (ptr3 < 0 || len3 < 0 || len3 > 268435455 || ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
     if (ptr3 % 1 !== 0) throw new TypeError(`list pointer [${ptr3}] is not aligned to 1`);
-    var result3 = new Uint8Array(memory0.buffer.slice(ptr3, ptr3 + len3 * 1));
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-write-and-flush"] [Instruction::CallInterface] (sync, @ enter)');
+    var result3 = new Uint8Array(memory0.buffer, ptr3, len3).slice();
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-write-and-flush"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15766,7 +16166,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'blockingWriteAndFlush',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15798,7 +16198,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15817,7 +16217,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.blockingWriteAndFlush(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
@@ -15863,6 +16263,7 @@ let gen= (function* _initGenerator () {
             
             var handle5 = e[symbolRscHandle];
             if (!handle5) {
+              
               const rep = (e[symbolRscRep] ?? ++captureCnt0) >>> 0;
               captureTable0.set(rep, e);
               handle5 = rscTableCreateOwn(handleTable0, rep);
@@ -15883,11 +16284,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-write-and-flush"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.3", function="[method]output-stream.blocking-write-and-flush"][Instruction::Return]', {
       funcName: '[method]output-stream.blocking-write-and-flush',
       paramCount: 0,
       async: false,
@@ -15909,18 +16310,19 @@ let gen= (function* _initGenerator () {
       const base = base3 + i * 4;
       var handle1 = dataView(memory0).getInt32((base) + 0, true);
       
-      var rep2 = handleTable1[(handle1 << 1) + 1] % T_OWN;
+      var rep2 = rscTableGet(handleTable1, handle1).rep;
       var rsc0 = captureTable1.get(rep2);
       if (!rsc0) {
         rsc0 = Object.create(Pollable.prototype);
         Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
         Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+        
       }
       
       curResourceBorrows.push(rsc0);
       result3.push(rsc0);
     }
-    _debugLog('[iface="wasi:io/poll@0.2.3", function="poll"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.3", function="poll"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15933,7 +16335,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'poll',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -15965,7 +16367,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15985,12 +16387,12 @@ let gen= (function* _initGenerator () {
           const hostRet = poll(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16016,38 +16418,13 @@ let gen= (function* _initGenerator () {
     curResourceBorrows = [];
     var val4 = ret;
     var len4 = val4.length;
-    var ptr4 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len4 * 4);
-    
-    ptr4>>>= 0;
-    if (ptr4 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 4)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var ptr4 = realloc0(0, 0, 4, len4 * 4);
+    ptr4 >>>= 0;
+    if (ptr4 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - ptr4;
+      if (remaining < 0 || len4 > Math.floor(remaining / 4)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     
     let valData4;
     const valLenBytes4 = len4 * 4;
@@ -16056,7 +16433,7 @@ let gen= (function* _initGenerator () {
       let offset = 0;
       const dv4 = new DataView(memory0.buffer);
       for (const v of val4) {
-        _requireValidNumericPrimitive.bind(null, 'u32')(v);
+        _requireValidNumericPrimitive('u32', v);
         dv4.setUint32(ptr4+ offset, v, true);
         offset += 4;
       }
@@ -16069,7 +16446,7 @@ let gen= (function* _initGenerator () {
     
     dataView(memory0).setUint32(((arg2 >>> 0)) + 4, len4, true);
     dataView(memory0).setUint32(((arg2 >>> 0)) + 0, ptr4, true);
-    _debugLog('[iface="wasi:io/poll@0.2.3", function="poll"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.3", function="poll"][Instruction::Return]', {
       funcName: 'poll',
       paramCount: 0,
       async: false,
@@ -16082,7 +16459,7 @@ let gen= (function* _initGenerator () {
   _trampoline59.manuallyAsync = true;
   
   const _trampoline60 = function(arg0, arg1) {
-    _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-bytes"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-bytes"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16095,7 +16472,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getRandomBytes',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16133,12 +16510,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getRandomBytes(BigInt.asUintN(64, BigInt(arg0)))),
+        fn: () => _trackHostOperation(() => getRandomBytes(BigInt.asUintN(64, BigInt(arg0))), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16154,38 +16531,12 @@ let gen= (function* _initGenerator () {
     getOrCreateAsyncState(0).throwIfInterrupted();
     var val0 = ret;
     var len0 = Array.isArray(val0) ? val0.length : val0.byteLength;
-    var ptr0 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 1, len0 * 1);
-    
-    ptr0>>>= 0;
-    if (ptr0 % 1 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (ptr0 > memory0.buffer.byteLength || len0 > Math.floor((memory0.buffer.byteLength - ptr0) / 1)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var ptr0 = realloc0(0, 0, 1, len0 * 1);
+    ptr0 >>>= 0;
+    {
+      const remaining = memory0.buffer.byteLength - ptr0;
+      if (remaining < 0 || len0 > remaining) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     
     let valData0;
     const valLenBytes0 = len0 * 1;
@@ -16194,7 +16545,7 @@ let gen= (function* _initGenerator () {
       let offset = 0;
       const dv0 = new DataView(memory0.buffer);
       for (const v of val0) {
-        _requireValidNumericPrimitive.bind(null, 'u8')(v);
+        _requireValidNumericPrimitive('u8', v);
         dv0.setUint8(ptr0+ offset, v, true);
         offset += 1;
       }
@@ -16207,7 +16558,7 @@ let gen= (function* _initGenerator () {
     
     dataView(memory0).setUint32(((arg1 >>> 0)) + 4, len0, true);
     dataView(memory0).setUint32(((arg1 >>> 0)) + 0, ptr0, true);
-    _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-bytes"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:random/random@0.2.3", function="get-random-bytes"][Instruction::Return]', {
       funcName: 'get-random-bytes',
       paramCount: 0,
       async: false,
@@ -16219,7 +16570,7 @@ let gen= (function* _initGenerator () {
   _trampoline60.fnName = 'wasi:random/random@0.2.3#getRandomBytes';
   
   const _trampoline61 = function(arg0) {
-    _debugLog('[iface="wasi:filesystem/preopens@0.2.3", function="get-directories"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/preopens@0.2.3", function="get-directories"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16232,7 +16583,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getDirectories',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16270,12 +16621,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getDirectories()),
+        fn: () => _trackHostOperation(() => getDirectories(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16291,40 +16642,15 @@ let gen= (function* _initGenerator () {
     getOrCreateAsyncState(0).throwIfInterrupted();
     var vec3 = ret;
     var len3 = vec3.length;
-    var result3 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len3 * 12);
-    
-    result3>>>= 0;
-    if (result3 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 12)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var result3 = realloc0(0, 0, 4, len3 * 12);
+    result3 >>>= 0;
+    if (result3 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result3;
+      if (remaining < 0 || len3 > Math.floor(remaining / 12)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     if (result3 < 0 || len3 < 0 || len3 > 22369621 || result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 12)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec3.length; i++) {
+    for (let i = 0; i < len3; i++) {
       const e = vec3[i];
       const base = result3 + i * 12;var [tuple0_0, tuple0_1] = e;
       
@@ -16335,6 +16661,7 @@ let gen= (function* _initGenerator () {
       
       var handle1 = tuple0_0[symbolRscHandle];
       if (!handle1) {
+        
         const rep = (tuple0_0[symbolRscRep] ?? ++captureCnt6) >>> 0;
         captureTable6.set(rep, tuple0_0);
         handle1 = rscTableCreateOwn(handleTable6, rep);
@@ -16342,31 +16669,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32((base) + 0, handle1, true);
       
-      var encodeRes = _utf8AllocateAndEncode(tuple0_1, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(tuple0_1, realloc0, memory0);
       var ptr2= encodeRes.ptr;
       var len2 = encodeRes.len;
       
@@ -16375,7 +16678,7 @@ let gen= (function* _initGenerator () {
     }
     dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len3, true);
     dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result3, true);
-    _debugLog('[iface="wasi:filesystem/preopens@0.2.3", function="get-directories"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/preopens@0.2.3", function="get-directories"][Instruction::Return]', {
       funcName: 'get-directories',
       paramCount: 0,
       async: false,
@@ -16385,20 +16688,21 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline61.fnName = 'wasi:filesystem/preopens@0.2.3#getDirectories';
-  
   const handleTable4 = [T_FLAG, 0];
   handleTable4._createdReps = new Set();
   handleTable4._componentIdx = 0;
+  handleTable4._resourceKind = 'host-defined resource';
+  handleTable4._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable4._resourcePeers.push(handleTable4);
   
-  
-  const captureTable4= new Map();
+  const captureTable4 = new Map();
   let captureCnt4= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable4, captures: captureTable4 });
   HANDLE_TABLES[4] = handleTable4;
   
   const _trampoline62 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stdin@0.2.3", function="get-terminal-stdin"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdin@0.2.3", function="get-terminal-stdin"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16411,7 +16715,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStdin',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16449,12 +16753,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStdin()),
+        fn: () => _trackHostOperation(() => getTerminalStdin(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16482,6 +16786,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt4) >>> 0;
         captureTable4.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable4, rep);
@@ -16489,7 +16794,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stdin@0.2.3", function="get-terminal-stdin"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdin@0.2.3", function="get-terminal-stdin"][Instruction::Return]', {
       funcName: 'get-terminal-stdin',
       paramCount: 0,
       async: false,
@@ -16499,20 +16804,21 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline62.fnName = 'wasi:cli/terminal-stdin@0.2.3#getTerminalStdin';
-  
   const handleTable5 = [T_FLAG, 0];
   handleTable5._createdReps = new Set();
   handleTable5._componentIdx = 0;
+  handleTable5._resourceKind = 'host-defined resource';
+  handleTable5._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable5._resourcePeers.push(handleTable5);
   
-  
-  const captureTable5= new Map();
+  const captureTable5 = new Map();
   let captureCnt5= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable5, captures: captureTable5 });
   HANDLE_TABLES[5] = handleTable5;
   
   const _trampoline63 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stdout@0.2.3", function="get-terminal-stdout"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdout@0.2.3", function="get-terminal-stdout"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16525,7 +16831,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStdout',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16563,12 +16869,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStdout()),
+        fn: () => _trackHostOperation(() => getTerminalStdout(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16596,6 +16902,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt5) >>> 0;
         captureTable5.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable5, rep);
@@ -16603,7 +16910,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stdout@0.2.3", function="get-terminal-stdout"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdout@0.2.3", function="get-terminal-stdout"][Instruction::Return]', {
       funcName: 'get-terminal-stdout',
       paramCount: 0,
       async: false,
@@ -16615,7 +16922,7 @@ let gen= (function* _initGenerator () {
   _trampoline63.fnName = 'wasi:cli/terminal-stdout@0.2.3#getTerminalStdout';
   
   const _trampoline64 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stderr@0.2.3", function="get-terminal-stderr"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stderr@0.2.3", function="get-terminal-stderr"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16628,7 +16935,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStderr',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16666,12 +16973,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStderr()),
+        fn: () => _trackHostOperation(() => getTerminalStderr(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16699,6 +17006,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt5) >>> 0;
         captureTable5.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable5, rep);
@@ -16706,7 +17014,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stderr@0.2.3", function="get-terminal-stderr"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stderr@0.2.3", function="get-terminal-stderr"][Instruction::Return]', {
       funcName: 'get-terminal-stderr',
       paramCount: 0,
       async: false,
@@ -16717,46 +17025,50 @@ let gen= (function* _initGenerator () {
   }
   _trampoline64.fnName = 'wasi:cli/terminal-stderr@0.2.3#getTerminalStderr';
   let exports3;
-  
   const handleTable8 = [T_FLAG, 0];
   handleTable8._createdReps = new Set();
   handleTable8._componentIdx = 0;
+  handleTable8._resourceKind = 'host-defined resource';
+  handleTable8._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable8._resourcePeers.push(handleTable8);
   
-  
-  const captureTable8= new Map();
+  const captureTable8 = new Map();
   let captureCnt8= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable8, captures: captureTable8 });
   HANDLE_TABLES[8] = handleTable8;
-  
   const handleTable9 = [T_FLAG, 0];
   handleTable9._createdReps = new Set();
   handleTable9._componentIdx = 0;
+  handleTable9._resourceKind = 'host-defined resource';
+  handleTable9._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable9._resourcePeers.push(handleTable9);
   
-  
-  const captureTable9= new Map();
+  const captureTable9 = new Map();
   let captureCnt9= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable9, captures: captureTable9 });
   HANDLE_TABLES[9] = handleTable9;
-  
   const handleTable10 = [T_FLAG, 0];
   handleTable10._createdReps = new Set();
   handleTable10._componentIdx = 0;
+  handleTable10._resourceKind = 'host-defined resource';
+  handleTable10._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable10._resourcePeers.push(handleTable10);
   
-  
-  const captureTable10= new Map();
+  const captureTable10 = new Map();
   let captureCnt10= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable10, captures: captureTable10 });
   HANDLE_TABLES[10] = handleTable10;
-  
   const handleTable11 = [T_FLAG, 0];
   handleTable11._createdReps = new Set();
   handleTable11._componentIdx = 0;
+  handleTable11._resourceKind = 'host-defined resource';
+  handleTable11._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable11._resourcePeers.push(handleTable11);
   
-  
-  const captureTable11= new Map();
+  const captureTable11 = new Map();
   let captureCnt11= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable11, captures: captureTable11 });
@@ -16768,25 +17080,28 @@ let gen= (function* _initGenerator () {
     const hostProvided = false;
     getOrCreateAsyncState(0).throwIfTrapped();
     
-    const { task, threadID } = createNewCurrentImplicitThread({
+    // The implicit thread is indexed once the task enters.
+    const { task } = createNewCurrentImplicitThread({
       componentIdx: 0,
       isAsync: false,
       isManualAsync: true,
       preserveFutureResult: false,
       entryFnName: 'run023Run',
-      getCallbackFn: () => null,
+      
       callbackFnName: null,
       errHandling: 'throw-result-err',
       callingWasmExport: true,
+      stringEncoding: 'utf8',
+      indexOnEntry: true,
     });
+    
     task.setCalleeIsAsync(false);
     task.setFuncTypeIsAsync(false);
     task.setReturnResultTypeIdx(4);
     
-    
     const started = await task.enter();
     if (!started) {
-      _debugLog('[Instruction::AsyncTaskReturn] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::AsyncTaskReturn] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.currentSubtask()?.id(),
       });
@@ -16804,13 +17119,9 @@ let gen= (function* _initGenerator () {
       throw err;
     }
     
+    const threadID = task.defaultThread().id();
     CURRENT_TASK_MAY_BLOCK.value = task.mayBlock() ? 1 : 0;
-    
-    if (null!== null) {
-      task.setReturnMemoryIdx(null);
-      task.setReturnMemory((() => null)());
-    }
-    
+    task.setLiftMemory((() => null)() ?? null);
     
     return await _withGlobalCurrentThreadMetaAsync({
       taskID: task.id(),
@@ -16819,7 +17130,7 @@ let gen= (function* _initGenerator () {
       fn: async () => {
         try {
           
-          _debugLog('[iface="wasi:cli/run@0.2.3", function="run"][Instruction::CallWasm] enter', {
+          DEBUG: _debugLog('[iface="wasi:cli/run@0.2.3", function="run"][Instruction::CallWasm] enter', {
             funcName: 'run',
             paramCount: 0,
             async: false,
@@ -16837,10 +17148,13 @@ let gen= (function* _initGenerator () {
             });
           } catch (err) {
             
-            _debugLog('[Instruction::CallWasm] error during async call', {
+            DEBUG: _debugLog('[Instruction::CallWasm] error during async call', {
               taskID: task.id(),
               err,
             });
+            if (typeof WebAssembly.Exception === 'function' && err instanceof WebAssembly.Exception) {
+              err = new WebAssemblyRuntimeError("wasm trap: uncaught exception propagated out of component", { cause: err });
+            }
             getOrCreateAsyncState(0).markTrapped(err);
             task.setErrored(err);
             task.reject(err);
@@ -16848,7 +17162,7 @@ let gen= (function* _initGenerator () {
             return task.completionPromise();
             
           }
-          task.endFirstSlice();
+          task.endInitialInvocation();
           
           let variant0;
           switch (ret) {
@@ -16870,7 +17184,7 @@ let gen= (function* _initGenerator () {
               throw new TypeError('invalid variant discriminant for expected');
             }
           }
-          _debugLog('[iface="wasi:cli/run@0.2.3", function="run"][Instruction::Return]', {
+          DEBUG: _debugLog('[iface="wasi:cli/run@0.2.3", function="run"][Instruction::Return]', {
             funcName: 'run',
             paramCount: 1,
             async: false,
@@ -16919,7 +17233,6 @@ let gen= (function* _initGenerator () {
   function trampoline1(handle) {
     const handleEntry = rscTableRemove(handleTable1, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable1.get(handleEntry.rep);
       if (rsc) {
         captureTable1.delete(handleEntry.rep);
@@ -16933,7 +17246,6 @@ let gen= (function* _initGenerator () {
   function trampoline2(handle) {
     const handleEntry = rscTableRemove(handleTable2, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable2.get(handleEntry.rep);
       if (rsc) {
         captureTable2.delete(handleEntry.rep);
@@ -16947,7 +17259,6 @@ let gen= (function* _initGenerator () {
   function trampoline3(handle) {
     const handleEntry = rscTableRemove(handleTable3, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable3.get(handleEntry.rep);
       if (rsc) {
         captureTable3.delete(handleEntry.rep);
@@ -17021,7 +17332,6 @@ let gen= (function* _initGenerator () {
   function trampoline10(handle) {
     const handleEntry = rscTableRemove(handleTable7, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable7.get(handleEntry.rep);
       if (rsc) {
         captureTable7.delete(handleEntry.rep);
@@ -17035,7 +17345,6 @@ let gen= (function* _initGenerator () {
   function trampoline11(handle) {
     const handleEntry = rscTableRemove(handleTable6, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable6.get(handleEntry.rep);
       if (rsc) {
         captureTable6.delete(handleEntry.rep);
@@ -17049,7 +17358,6 @@ let gen= (function* _initGenerator () {
   function trampoline12(handle) {
     const handleEntry = rscTableRemove(handleTable0, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable0.get(handleEntry.rep);
       if (rsc) {
         captureTable0.delete(handleEntry.rep);
@@ -17306,7 +17614,6 @@ let gen= (function* _initGenerator () {
   function trampoline18(handle) {
     const handleEntry = rscTableRemove(handleTable4, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable4.get(handleEntry.rep);
       if (rsc) {
         captureTable4.delete(handleEntry.rep);
@@ -17320,7 +17627,6 @@ let gen= (function* _initGenerator () {
   function trampoline19(handle) {
     const handleEntry = rscTableRemove(handleTable5, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable5.get(handleEntry.rep);
       if (rsc) {
         captureTable5.delete(handleEntry.rep);
@@ -20045,259 +20351,289 @@ let gen= (function* _initGenerator () {
   });
   ({ exports: exports0 } = yield instantiateCore(yield module2));
   ({ exports: exports1 } = yield instantiateCore(yield module0, {
-    "wasi:io/poll@0.2.0": {
-      "[resource-drop]pollable": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
+    __proto__: null,
+    ["wasi:io/poll@0.2.0"]: {
+      __proto__: null,
+      ["[resource-drop]pollable"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
     },
-    "wasi:io/streams@0.2.0": {
-      "[resource-drop]input-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline2), true), { _jcoMaySuspend: false }),
-      "[resource-drop]output-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
+    ["wasi:io/streams@0.2.0"]: {
+      __proto__: null,
+      ["[resource-drop]input-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline2), true), { _jcoMaySuspend: false }),
+      ["[resource-drop]output-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
     },
-    "wasi:random/random@0.2.0": {
-      "get-random-u64": Object.assign(_guardTrap(0, trampoline0, false), { _jcoMaySuspend: false }),
+    ["wasi:random/random@0.2.0"]: {
+      __proto__: null,
+      ["get-random-u64"]: Object.assign(_guardTrap(0, trampoline0, false), { _jcoMaySuspend: false }),
     },
-    "wasi:sockets/tcp@0.2.0": {
-      "[resource-drop]tcp-socket": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline7), true), { _jcoMaySuspend: false }),
+    ["wasi:sockets/tcp@0.2.0"]: {
+      __proto__: null,
+      ["[resource-drop]tcp-socket"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline7), true), { _jcoMaySuspend: false }),
     },
-    "wasi:sockets/udp@0.2.0": {
-      "[resource-drop]incoming-datagram-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline5), true), { _jcoMaySuspend: false }),
-      "[resource-drop]outgoing-datagram-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline6), true), { _jcoMaySuspend: false }),
-      "[resource-drop]udp-socket": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline4), true), { _jcoMaySuspend: false }),
+    ["wasi:sockets/udp@0.2.0"]: {
+      __proto__: null,
+      ["[resource-drop]incoming-datagram-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline5), true), { _jcoMaySuspend: false }),
+      ["[resource-drop]outgoing-datagram-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline6), true), { _jcoMaySuspend: false }),
+      ["[resource-drop]udp-socket"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline4), true), { _jcoMaySuspend: false }),
     },
-    wasi_snapshot_preview1: {
-      adapter_close_badfd: Object.assign(exports0["35"], { _jcoMaySuspend: false }),
-      args_get: Object.assign(exports0["23"], { _jcoMaySuspend: false }),
-      args_sizes_get: Object.assign(exports0["22"], { _jcoMaySuspend: false }),
-      clock_res_get: Object.assign(exports0["26"], { _jcoMaySuspend: false }),
-      clock_time_get: Object.assign(exports0["6"], { _jcoMaySuspend: false }),
-      environ_get: Object.assign(exports0["24"], { _jcoMaySuspend: false }),
-      environ_sizes_get: Object.assign(exports0["25"], { _jcoMaySuspend: false }),
-      fd_advise: Object.assign(exports0["27"], { _jcoMaySuspend: false }),
-      fd_close: Object.assign(exports0["28"], { _jcoMaySuspend: false }),
-      fd_datasync: Object.assign(exports0["7"], { _jcoMaySuspend: false }),
-      fd_fdstat_get: Object.assign(exports0["29"], { _jcoMaySuspend: false }),
-      fd_filestat_get: Object.assign(exports0["5"], { _jcoMaySuspend: false }),
-      fd_filestat_set_size: Object.assign(exports0["1"], { _jcoMaySuspend: false }),
-      fd_filestat_set_times: Object.assign(exports0["20"], { _jcoMaySuspend: false }),
-      fd_prestat_dir_name: Object.assign(exports0["31"], { _jcoMaySuspend: false }),
-      fd_prestat_get: Object.assign(exports0["30"], { _jcoMaySuspend: false }),
-      fd_read: Object.assign(exports0["2"], { _jcoMaySuspend: false }),
-      fd_readdir: Object.assign(exports0["12"], { _jcoMaySuspend: false }),
-      fd_seek: Object.assign(exports0["0"], { _jcoMaySuspend: false }),
-      fd_sync: Object.assign(exports0["8"], { _jcoMaySuspend: false }),
-      fd_tell: Object.assign(exports0["4"], { _jcoMaySuspend: false }),
-      fd_write: Object.assign(exports0["3"], { _jcoMaySuspend: false }),
-      path_create_directory: Object.assign(exports0["13"], { _jcoMaySuspend: false }),
-      path_filestat_get: Object.assign(exports0["14"], { _jcoMaySuspend: false }),
-      path_filestat_set_times: Object.assign(exports0["32"], { _jcoMaySuspend: false }),
-      path_link: Object.assign(exports0["19"], { _jcoMaySuspend: false }),
-      path_open: Object.assign(exports0["11"], { _jcoMaySuspend: false }),
-      path_readlink: Object.assign(exports0["18"], { _jcoMaySuspend: false }),
-      path_remove_directory: Object.assign(exports0["17"], { _jcoMaySuspend: false }),
-      path_rename: Object.assign(exports0["16"], { _jcoMaySuspend: false }),
-      path_symlink: Object.assign(exports0["33"], { _jcoMaySuspend: false }),
-      path_unlink_file: Object.assign(exports0["15"], { _jcoMaySuspend: false }),
-      poll_oneoff: Object.assign(exports0["9"], { _jcoMaySuspend: false }),
-      proc_exit: Object.assign(exports0["34"], { _jcoMaySuspend: false }),
-      random_get: Object.assign(exports0["10"], { _jcoMaySuspend: false }),
-      sched_yield: Object.assign(exports0["21"], { _jcoMaySuspend: false }),
+    ["wasi_snapshot_preview1"]: {
+      __proto__: null,
+      ["adapter_close_badfd"]: Object.assign(exports0["35"], { _jcoMaySuspend: false }),
+      ["args_get"]: Object.assign(exports0["23"], { _jcoMaySuspend: false }),
+      ["args_sizes_get"]: Object.assign(exports0["22"], { _jcoMaySuspend: false }),
+      ["clock_res_get"]: Object.assign(exports0["26"], { _jcoMaySuspend: false }),
+      ["clock_time_get"]: Object.assign(exports0["6"], { _jcoMaySuspend: false }),
+      ["environ_get"]: Object.assign(exports0["24"], { _jcoMaySuspend: false }),
+      ["environ_sizes_get"]: Object.assign(exports0["25"], { _jcoMaySuspend: false }),
+      ["fd_advise"]: Object.assign(exports0["27"], { _jcoMaySuspend: false }),
+      ["fd_close"]: Object.assign(exports0["28"], { _jcoMaySuspend: false }),
+      ["fd_datasync"]: Object.assign(exports0["7"], { _jcoMaySuspend: false }),
+      ["fd_fdstat_get"]: Object.assign(exports0["29"], { _jcoMaySuspend: false }),
+      ["fd_filestat_get"]: Object.assign(exports0["5"], { _jcoMaySuspend: false }),
+      ["fd_filestat_set_size"]: Object.assign(exports0["1"], { _jcoMaySuspend: false }),
+      ["fd_filestat_set_times"]: Object.assign(exports0["20"], { _jcoMaySuspend: false }),
+      ["fd_prestat_dir_name"]: Object.assign(exports0["31"], { _jcoMaySuspend: false }),
+      ["fd_prestat_get"]: Object.assign(exports0["30"], { _jcoMaySuspend: false }),
+      ["fd_read"]: Object.assign(exports0["2"], { _jcoMaySuspend: false }),
+      ["fd_readdir"]: Object.assign(exports0["12"], { _jcoMaySuspend: false }),
+      ["fd_seek"]: Object.assign(exports0["0"], { _jcoMaySuspend: false }),
+      ["fd_sync"]: Object.assign(exports0["8"], { _jcoMaySuspend: false }),
+      ["fd_tell"]: Object.assign(exports0["4"], { _jcoMaySuspend: false }),
+      ["fd_write"]: Object.assign(exports0["3"], { _jcoMaySuspend: false }),
+      ["path_create_directory"]: Object.assign(exports0["13"], { _jcoMaySuspend: false }),
+      ["path_filestat_get"]: Object.assign(exports0["14"], { _jcoMaySuspend: false }),
+      ["path_filestat_set_times"]: Object.assign(exports0["32"], { _jcoMaySuspend: false }),
+      ["path_link"]: Object.assign(exports0["19"], { _jcoMaySuspend: false }),
+      ["path_open"]: Object.assign(exports0["11"], { _jcoMaySuspend: false }),
+      ["path_readlink"]: Object.assign(exports0["18"], { _jcoMaySuspend: false }),
+      ["path_remove_directory"]: Object.assign(exports0["17"], { _jcoMaySuspend: false }),
+      ["path_rename"]: Object.assign(exports0["16"], { _jcoMaySuspend: false }),
+      ["path_symlink"]: Object.assign(exports0["33"], { _jcoMaySuspend: false }),
+      ["path_unlink_file"]: Object.assign(exports0["15"], { _jcoMaySuspend: false }),
+      ["poll_oneoff"]: Object.assign(exports0["9"], { _jcoMaySuspend: false }),
+      ["proc_exit"]: Object.assign(exports0["34"], { _jcoMaySuspend: false }),
+      ["random_get"]: Object.assign(exports0["10"], { _jcoMaySuspend: false }),
+      ["sched_yield"]: Object.assign(exports0["21"], { _jcoMaySuspend: false }),
     },
   }));
   ({ exports: exports2 } = yield instantiateCore(yield module1, {
-    __main_module__: {
-      _start: Object.assign(exports1._start, { _jcoMaySuspend: false }),
-      cabi_realloc: Object.assign(exports1.cabi_realloc, { _jcoMaySuspend: false }),
+    __proto__: null,
+    ["__main_module__"]: {
+      __proto__: null,
+      ["_start"]: Object.assign(exports1._start, { _jcoMaySuspend: false }),
+      ["cabi_realloc"]: Object.assign(exports1.cabi_realloc, { _jcoMaySuspend: false }),
     },
-    env: {
-      memory: exports1.memory,
+    ["env"]: {
+      __proto__: null,
+      ["memory"]: exports1.memory,
     },
-    "wasi:cli/environment@0.2.3": {
-      "get-arguments": Object.assign(exports0["36"], { _jcoMaySuspend: false }),
-      "get-environment": Object.assign(exports0["37"], { _jcoMaySuspend: false }),
+    ["wasi:cli/environment@0.2.3"]: {
+      __proto__: null,
+      ["get-arguments"]: Object.assign(exports0["36"], { _jcoMaySuspend: false }),
+      ["get-environment"]: Object.assign(exports0["37"], { _jcoMaySuspend: false }),
     },
-    "wasi:cli/exit@0.2.3": {
-      exit: Object.assign(_guardTrap(0, trampoline22, false), { _jcoMaySuspend: false }),
+    ["wasi:cli/exit@0.2.3"]: {
+      __proto__: null,
+      ["exit"]: Object.assign(_guardTrap(0, trampoline22, false), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/stderr@0.2.3": {
-      "get-stderr": Object.assign(_guardTrap(0, trampoline17, false), { _jcoMaySuspend: false }),
+    ["wasi:cli/stderr@0.2.3"]: {
+      __proto__: null,
+      ["get-stderr"]: Object.assign(_guardTrap(0, trampoline17, false), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/stdin@0.2.3": {
-      "get-stdin": Object.assign(_guardTrap(0, trampoline20, false), { _jcoMaySuspend: false }),
+    ["wasi:cli/stdin@0.2.3"]: {
+      __proto__: null,
+      ["get-stdin"]: Object.assign(_guardTrap(0, trampoline20, false), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/stdout@0.2.3": {
-      "get-stdout": Object.assign(_guardTrap(0, trampoline21, false), { _jcoMaySuspend: false }),
+    ["wasi:cli/stdout@0.2.3"]: {
+      __proto__: null,
+      ["get-stdout"]: Object.assign(_guardTrap(0, trampoline21, false), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/terminal-input@0.2.3": {
-      "[resource-drop]terminal-input": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline18), true), { _jcoMaySuspend: false }),
+    ["wasi:cli/terminal-input@0.2.3"]: {
+      __proto__: null,
+      ["[resource-drop]terminal-input"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline18), true), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/terminal-output@0.2.3": {
-      "[resource-drop]terminal-output": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline19), true), { _jcoMaySuspend: false }),
+    ["wasi:cli/terminal-output@0.2.3"]: {
+      __proto__: null,
+      ["[resource-drop]terminal-output"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline19), true), { _jcoMaySuspend: false }),
     },
-    "wasi:cli/terminal-stderr@0.2.3": {
-      "get-terminal-stderr": Object.assign(exports0["77"], { _jcoMaySuspend: false }),
+    ["wasi:cli/terminal-stderr@0.2.3"]: {
+      __proto__: null,
+      ["get-terminal-stderr"]: Object.assign(exports0["77"], { _jcoMaySuspend: false }),
     },
-    "wasi:cli/terminal-stdin@0.2.3": {
-      "get-terminal-stdin": Object.assign(exports0["75"], { _jcoMaySuspend: false }),
+    ["wasi:cli/terminal-stdin@0.2.3"]: {
+      __proto__: null,
+      ["get-terminal-stdin"]: Object.assign(exports0["75"], { _jcoMaySuspend: false }),
     },
-    "wasi:cli/terminal-stdout@0.2.3": {
-      "get-terminal-stdout": Object.assign(exports0["76"], { _jcoMaySuspend: false }),
+    ["wasi:cli/terminal-stdout@0.2.3"]: {
+      __proto__: null,
+      ["get-terminal-stdout"]: Object.assign(exports0["76"], { _jcoMaySuspend: false }),
     },
-    "wasi:clocks/monotonic-clock@0.2.3": {
-      now: Object.assign(_guardTrap(0, trampoline9, false), { _jcoMaySuspend: false }),
-      resolution: Object.assign(_guardTrap(0, trampoline8, false), { _jcoMaySuspend: false }),
-      "subscribe-duration": trampoline15,
-      "subscribe-instant": trampoline16,
+    ["wasi:clocks/monotonic-clock@0.2.3"]: {
+      __proto__: null,
+      ["now"]: Object.assign(_guardTrap(0, trampoline9, false), { _jcoMaySuspend: false }),
+      ["resolution"]: Object.assign(_guardTrap(0, trampoline8, false), { _jcoMaySuspend: false }),
+      ["subscribe-duration"]: trampoline15,
+      ["subscribe-instant"]: trampoline16,
     },
-    "wasi:clocks/wall-clock@0.2.3": {
-      now: Object.assign(exports0["39"], { _jcoMaySuspend: false }),
-      resolution: Object.assign(exports0["38"], { _jcoMaySuspend: false }),
+    ["wasi:clocks/wall-clock@0.2.3"]: {
+      __proto__: null,
+      ["now"]: Object.assign(exports0["39"], { _jcoMaySuspend: false }),
+      ["resolution"]: Object.assign(exports0["38"], { _jcoMaySuspend: false }),
     },
-    "wasi:filesystem/preopens@0.2.3": {
-      "get-directories": Object.assign(exports0["74"], { _jcoMaySuspend: false }),
+    ["wasi:filesystem/preopens@0.2.3"]: {
+      __proto__: null,
+      ["get-directories"]: Object.assign(exports0["74"], { _jcoMaySuspend: false }),
     },
-    "wasi:filesystem/types@0.2.3": {
-      "[method]descriptor.advise": Object.assign(exports0["40"], { _jcoMaySuspend: false }),
-      "[method]descriptor.append-via-stream": Object.assign(exports0["60"], { _jcoMaySuspend: false }),
-      "[method]descriptor.create-directory-at": Object.assign(exports0["49"], { _jcoMaySuspend: false }),
-      "[method]descriptor.get-flags": Object.assign(exports0["42"], { _jcoMaySuspend: false }),
-      "[method]descriptor.get-type": Object.assign(exports0["61"], { _jcoMaySuspend: false }),
-      "[method]descriptor.link-at": Object.assign(exports0["52"], { _jcoMaySuspend: false }),
-      "[method]descriptor.metadata-hash": Object.assign(exports0["64"], { _jcoMaySuspend: false }),
-      "[method]descriptor.metadata-hash-at": Object.assign(exports0["65"], { _jcoMaySuspend: false }),
-      "[method]descriptor.open-at": Object.assign(exports0["53"], { _jcoMaySuspend: false }),
-      "[method]descriptor.read-directory": Object.assign(exports0["46"], { _jcoMaySuspend: false }),
-      "[method]descriptor.read-via-stream": Object.assign(exports0["58"], { _jcoMaySuspend: false }),
-      "[method]descriptor.readlink-at": Object.assign(exports0["63"], { _jcoMaySuspend: false }),
-      "[method]descriptor.remove-directory-at": Object.assign(exports0["54"], { _jcoMaySuspend: false }),
-      "[method]descriptor.rename-at": Object.assign(exports0["55"], { _jcoMaySuspend: false }),
-      "[method]descriptor.set-size": Object.assign(exports0["43"], { _jcoMaySuspend: false }),
-      "[method]descriptor.set-times": Object.assign(exports0["44"], { _jcoMaySuspend: false }),
-      "[method]descriptor.set-times-at": Object.assign(exports0["51"], { _jcoMaySuspend: false }),
-      "[method]descriptor.stat": Object.assign(exports0["62"], { _jcoMaySuspend: false }),
-      "[method]descriptor.stat-at": Object.assign(exports0["50"], { _jcoMaySuspend: false }),
-      "[method]descriptor.symlink-at": Object.assign(exports0["56"], { _jcoMaySuspend: false }),
-      "[method]descriptor.sync": Object.assign(exports0["48"], { _jcoMaySuspend: false }),
-      "[method]descriptor.sync-data": Object.assign(exports0["41"], { _jcoMaySuspend: false }),
-      "[method]descriptor.unlink-file-at": Object.assign(exports0["57"], { _jcoMaySuspend: false }),
-      "[method]descriptor.write-via-stream": Object.assign(exports0["59"], { _jcoMaySuspend: false }),
-      "[method]directory-entry-stream.read-directory-entry": Object.assign(exports0["47"], { _jcoMaySuspend: false }),
-      "[resource-drop]descriptor": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline11), true), { _jcoMaySuspend: false }),
-      "[resource-drop]directory-entry-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline10), true), { _jcoMaySuspend: false }),
-      "filesystem-error-code": Object.assign(exports0["45"], { _jcoMaySuspend: false }),
+    ["wasi:filesystem/types@0.2.3"]: {
+      __proto__: null,
+      ["[method]descriptor.advise"]: Object.assign(exports0["40"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.append-via-stream"]: Object.assign(exports0["60"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.create-directory-at"]: Object.assign(exports0["49"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.get-flags"]: Object.assign(exports0["42"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.get-type"]: Object.assign(exports0["61"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.link-at"]: Object.assign(exports0["52"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.metadata-hash"]: Object.assign(exports0["64"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.metadata-hash-at"]: Object.assign(exports0["65"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.open-at"]: Object.assign(exports0["53"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.read-directory"]: Object.assign(exports0["46"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.read-via-stream"]: Object.assign(exports0["58"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.readlink-at"]: Object.assign(exports0["63"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.remove-directory-at"]: Object.assign(exports0["54"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.rename-at"]: Object.assign(exports0["55"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.set-size"]: Object.assign(exports0["43"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.set-times"]: Object.assign(exports0["44"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.set-times-at"]: Object.assign(exports0["51"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.stat"]: Object.assign(exports0["62"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.stat-at"]: Object.assign(exports0["50"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.symlink-at"]: Object.assign(exports0["56"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.sync"]: Object.assign(exports0["48"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.sync-data"]: Object.assign(exports0["41"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.unlink-file-at"]: Object.assign(exports0["57"], { _jcoMaySuspend: false }),
+      ["[method]descriptor.write-via-stream"]: Object.assign(exports0["59"], { _jcoMaySuspend: false }),
+      ["[method]directory-entry-stream.read-directory-entry"]: Object.assign(exports0["47"], { _jcoMaySuspend: false }),
+      ["[resource-drop]descriptor"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline11), true), { _jcoMaySuspend: false }),
+      ["[resource-drop]directory-entry-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline10), true), { _jcoMaySuspend: false }),
+      ["filesystem-error-code"]: Object.assign(exports0["45"], { _jcoMaySuspend: false }),
     },
-    "wasi:io/error@0.2.3": {
-      "[resource-drop]error": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline12), true), { _jcoMaySuspend: false }),
+    ["wasi:io/error@0.2.3"]: {
+      __proto__: null,
+      ["[resource-drop]error"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline12), true), { _jcoMaySuspend: false }),
     },
-    "wasi:io/poll@0.2.3": {
-      "[resource-drop]pollable": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
-      poll: Object.assign(exports0["72"], { _jcoMaySuspend: false }),
+    ["wasi:io/poll@0.2.3"]: {
+      __proto__: null,
+      ["[resource-drop]pollable"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
+      ["poll"]: Object.assign(exports0["72"], { _jcoMaySuspend: false }),
     },
-    "wasi:io/streams@0.2.3": {
-      "[method]input-stream.blocking-read": Object.assign(exports0["67"], { _jcoMaySuspend: false }),
-      "[method]input-stream.read": Object.assign(exports0["66"], { _jcoMaySuspend: false }),
-      "[method]input-stream.subscribe": Object.assign(_guardTrap(0, trampoline13, false), { _jcoMaySuspend: false }),
-      "[method]output-stream.blocking-flush": Object.assign(exports0["70"], { _jcoMaySuspend: false }),
-      "[method]output-stream.blocking-write-and-flush": Object.assign(exports0["71"], { _jcoMaySuspend: false }),
-      "[method]output-stream.check-write": Object.assign(exports0["68"], { _jcoMaySuspend: false }),
-      "[method]output-stream.subscribe": Object.assign(_guardTrap(0, trampoline14, false), { _jcoMaySuspend: false }),
-      "[method]output-stream.write": Object.assign(exports0["69"], { _jcoMaySuspend: false }),
-      "[resource-drop]input-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline2), true), { _jcoMaySuspend: false }),
-      "[resource-drop]output-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
+    ["wasi:io/streams@0.2.3"]: {
+      __proto__: null,
+      ["[method]input-stream.blocking-read"]: Object.assign(exports0["67"], { _jcoMaySuspend: false }),
+      ["[method]input-stream.read"]: Object.assign(exports0["66"], { _jcoMaySuspend: false }),
+      ["[method]input-stream.subscribe"]: Object.assign(_guardTrap(0, trampoline13, false), { _jcoMaySuspend: false }),
+      ["[method]output-stream.blocking-flush"]: Object.assign(exports0["70"], { _jcoMaySuspend: false }),
+      ["[method]output-stream.blocking-write-and-flush"]: Object.assign(exports0["71"], { _jcoMaySuspend: false }),
+      ["[method]output-stream.check-write"]: Object.assign(exports0["68"], { _jcoMaySuspend: false }),
+      ["[method]output-stream.subscribe"]: Object.assign(_guardTrap(0, trampoline14, false), { _jcoMaySuspend: false }),
+      ["[method]output-stream.write"]: Object.assign(exports0["69"], { _jcoMaySuspend: false }),
+      ["[resource-drop]input-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline2), true), { _jcoMaySuspend: false }),
+      ["[resource-drop]output-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
     },
-    "wasi:random/random@0.2.3": {
-      "get-random-bytes": Object.assign(exports0["73"], { _jcoMaySuspend: false }),
+    ["wasi:random/random@0.2.3"]: {
+      __proto__: null,
+      ["get-random-bytes"]: Object.assign(exports0["73"], { _jcoMaySuspend: false }),
     },
   }));
   memory0 = exports1.memory;
-  realloc0 = (oldPtr, oldSize, align, newSize) => exports2.cabi_import_realloc(oldPtr, oldSize, align, newSize) >>> 0;
+  realloc0 = guardCannotLeave(0, (oldPtr, oldSize, align, newSize) => exports2.cabi_import_realloc(oldPtr, oldSize, align, newSize) >>> 0, true);
   
   try {
-    const realloc0Promising = WebAssembly.promising(exports2.cabi_import_realloc);
+    const realloc0Promising = guardCannotLeave(0, WebAssembly.promising(exports2.cabi_import_realloc), true);
     realloc0Async = async (oldPtr, oldSize, align, newSize) => (await realloc0Promising(oldPtr, oldSize, align, newSize)) >>> 0;
   } catch(err) {
     realloc0Async = realloc0;
   }
   
   ({ exports: exports3 } = yield instantiateCore(yield module3, {
-    "": {
-      $imports: exports0.$imports,
-      "0": Object.assign(exports2.fd_seek, { _jcoMaySuspend: false }),
-      "1": Object.assign(exports2.fd_filestat_set_size, { _jcoMaySuspend: false }),
-      "10": Object.assign(exports2.random_get, { _jcoMaySuspend: false }),
-      "11": Object.assign(exports2.path_open, { _jcoMaySuspend: false }),
-      "12": Object.assign(exports2.fd_readdir, { _jcoMaySuspend: false }),
-      "13": Object.assign(exports2.path_create_directory, { _jcoMaySuspend: false }),
-      "14": Object.assign(exports2.path_filestat_get, { _jcoMaySuspend: false }),
-      "15": Object.assign(exports2.path_unlink_file, { _jcoMaySuspend: false }),
-      "16": Object.assign(exports2.path_rename, { _jcoMaySuspend: false }),
-      "17": Object.assign(exports2.path_remove_directory, { _jcoMaySuspend: false }),
-      "18": Object.assign(exports2.path_readlink, { _jcoMaySuspend: false }),
-      "19": Object.assign(exports2.path_link, { _jcoMaySuspend: false }),
-      "2": Object.assign(exports2.fd_read, { _jcoMaySuspend: false }),
-      "20": Object.assign(exports2.fd_filestat_set_times, { _jcoMaySuspend: false }),
-      "21": Object.assign(exports2.sched_yield, { _jcoMaySuspend: false }),
-      "22": Object.assign(exports2.args_sizes_get, { _jcoMaySuspend: false }),
-      "23": Object.assign(exports2.args_get, { _jcoMaySuspend: false }),
-      "24": Object.assign(exports2.environ_get, { _jcoMaySuspend: false }),
-      "25": Object.assign(exports2.environ_sizes_get, { _jcoMaySuspend: false }),
-      "26": Object.assign(exports2.clock_res_get, { _jcoMaySuspend: false }),
-      "27": Object.assign(exports2.fd_advise, { _jcoMaySuspend: false }),
-      "28": Object.assign(exports2.fd_close, { _jcoMaySuspend: false }),
-      "29": Object.assign(exports2.fd_fdstat_get, { _jcoMaySuspend: false }),
-      "3": Object.assign(exports2.fd_write, { _jcoMaySuspend: false }),
-      "30": Object.assign(exports2.fd_prestat_get, { _jcoMaySuspend: false }),
-      "31": Object.assign(exports2.fd_prestat_dir_name, { _jcoMaySuspend: false }),
-      "32": Object.assign(exports2.path_filestat_set_times, { _jcoMaySuspend: false }),
-      "33": Object.assign(exports2.path_symlink, { _jcoMaySuspend: false }),
-      "34": Object.assign(exports2.proc_exit, { _jcoMaySuspend: false }),
-      "35": Object.assign(exports2.adapter_close_badfd, { _jcoMaySuspend: false }),
-      "36": Object.assign(_guardTrap(0, trampoline23, false), { _jcoMaySuspend: false }),
-      "37": Object.assign(_guardTrap(0, trampoline24, false), { _jcoMaySuspend: false }),
-      "38": Object.assign(_guardTrap(0, trampoline25, false), { _jcoMaySuspend: false }),
-      "39": Object.assign(_guardTrap(0, trampoline26, false), { _jcoMaySuspend: false }),
-      "4": Object.assign(exports2.fd_tell, { _jcoMaySuspend: false }),
-      "40": trampoline27,
-      "41": Object.assign(_guardTrap(0, trampoline28, false), { _jcoMaySuspend: false }),
-      "42": Object.assign(_guardTrap(0, trampoline29, false), { _jcoMaySuspend: false }),
-      "43": trampoline30,
-      "44": Object.assign(_guardTrap(0, trampoline31, false), { _jcoMaySuspend: false }),
-      "45": Object.assign(_guardTrap(0, trampoline32, false), { _jcoMaySuspend: false }),
-      "46": trampoline33,
-      "47": Object.assign(_guardTrap(0, trampoline34, false), { _jcoMaySuspend: false }),
-      "48": Object.assign(_guardTrap(0, trampoline35, false), { _jcoMaySuspend: false }),
-      "49": trampoline36,
-      "5": Object.assign(exports2.fd_filestat_get, { _jcoMaySuspend: false }),
-      "50": trampoline37,
-      "51": Object.assign(_guardTrap(0, trampoline38, false), { _jcoMaySuspend: false }),
-      "52": Object.assign(_guardTrap(0, trampoline39, false), { _jcoMaySuspend: false }),
-      "53": trampoline40,
-      "54": trampoline41,
-      "55": trampoline42,
-      "56": trampoline43,
-      "57": trampoline44,
-      "58": Object.assign(_guardTrap(0, trampoline45, false), { _jcoMaySuspend: false }),
-      "59": Object.assign(_guardTrap(0, trampoline46, false), { _jcoMaySuspend: false }),
-      "6": Object.assign(exports2.clock_time_get, { _jcoMaySuspend: false }),
-      "60": trampoline47,
-      "61": Object.assign(_guardTrap(0, trampoline48, false), { _jcoMaySuspend: false }),
-      "62": trampoline49,
-      "63": Object.assign(_guardTrap(0, trampoline50, false), { _jcoMaySuspend: false }),
-      "64": Object.assign(_guardTrap(0, trampoline51, false), { _jcoMaySuspend: false }),
-      "65": Object.assign(_guardTrap(0, trampoline52, false), { _jcoMaySuspend: false }),
-      "66": Object.assign(_guardTrap(0, trampoline53, false), { _jcoMaySuspend: false }),
-      "67": trampoline54,
-      "68": Object.assign(_guardTrap(0, trampoline55, false), { _jcoMaySuspend: false }),
-      "69": Object.assign(_guardTrap(0, trampoline56, false), { _jcoMaySuspend: false }),
-      "7": Object.assign(exports2.fd_datasync, { _jcoMaySuspend: false }),
-      "70": trampoline57,
-      "71": trampoline58,
-      "72": trampoline59,
-      "73": Object.assign(_guardTrap(0, trampoline60, false), { _jcoMaySuspend: false }),
-      "74": Object.assign(_guardTrap(0, trampoline61, false), { _jcoMaySuspend: false }),
-      "75": Object.assign(_guardTrap(0, trampoline62, false), { _jcoMaySuspend: false }),
-      "76": Object.assign(_guardTrap(0, trampoline63, false), { _jcoMaySuspend: false }),
-      "77": Object.assign(_guardTrap(0, trampoline64, false), { _jcoMaySuspend: false }),
-      "8": Object.assign(exports2.fd_sync, { _jcoMaySuspend: false }),
-      "9": exports2.poll_oneoff,
+    __proto__: null,
+    [""]: {
+      __proto__: null,
+      ["$imports"]: exports0.$imports,
+      ["0"]: Object.assign(exports2.fd_seek, { _jcoMaySuspend: false }),
+      ["1"]: Object.assign(exports2.fd_filestat_set_size, { _jcoMaySuspend: false }),
+      ["10"]: Object.assign(exports2.random_get, { _jcoMaySuspend: false }),
+      ["11"]: Object.assign(exports2.path_open, { _jcoMaySuspend: false }),
+      ["12"]: Object.assign(exports2.fd_readdir, { _jcoMaySuspend: false }),
+      ["13"]: Object.assign(exports2.path_create_directory, { _jcoMaySuspend: false }),
+      ["14"]: Object.assign(exports2.path_filestat_get, { _jcoMaySuspend: false }),
+      ["15"]: Object.assign(exports2.path_unlink_file, { _jcoMaySuspend: false }),
+      ["16"]: Object.assign(exports2.path_rename, { _jcoMaySuspend: false }),
+      ["17"]: Object.assign(exports2.path_remove_directory, { _jcoMaySuspend: false }),
+      ["18"]: Object.assign(exports2.path_readlink, { _jcoMaySuspend: false }),
+      ["19"]: Object.assign(exports2.path_link, { _jcoMaySuspend: false }),
+      ["2"]: Object.assign(exports2.fd_read, { _jcoMaySuspend: false }),
+      ["20"]: Object.assign(exports2.fd_filestat_set_times, { _jcoMaySuspend: false }),
+      ["21"]: Object.assign(exports2.sched_yield, { _jcoMaySuspend: false }),
+      ["22"]: Object.assign(exports2.args_sizes_get, { _jcoMaySuspend: false }),
+      ["23"]: Object.assign(exports2.args_get, { _jcoMaySuspend: false }),
+      ["24"]: Object.assign(exports2.environ_get, { _jcoMaySuspend: false }),
+      ["25"]: Object.assign(exports2.environ_sizes_get, { _jcoMaySuspend: false }),
+      ["26"]: Object.assign(exports2.clock_res_get, { _jcoMaySuspend: false }),
+      ["27"]: Object.assign(exports2.fd_advise, { _jcoMaySuspend: false }),
+      ["28"]: Object.assign(exports2.fd_close, { _jcoMaySuspend: false }),
+      ["29"]: Object.assign(exports2.fd_fdstat_get, { _jcoMaySuspend: false }),
+      ["3"]: Object.assign(exports2.fd_write, { _jcoMaySuspend: false }),
+      ["30"]: Object.assign(exports2.fd_prestat_get, { _jcoMaySuspend: false }),
+      ["31"]: Object.assign(exports2.fd_prestat_dir_name, { _jcoMaySuspend: false }),
+      ["32"]: Object.assign(exports2.path_filestat_set_times, { _jcoMaySuspend: false }),
+      ["33"]: Object.assign(exports2.path_symlink, { _jcoMaySuspend: false }),
+      ["34"]: Object.assign(exports2.proc_exit, { _jcoMaySuspend: false }),
+      ["35"]: Object.assign(exports2.adapter_close_badfd, { _jcoMaySuspend: false }),
+      ["36"]: Object.assign(_guardTrap(0, trampoline23, false), { _jcoMaySuspend: false }),
+      ["37"]: Object.assign(_guardTrap(0, trampoline24, false), { _jcoMaySuspend: false }),
+      ["38"]: Object.assign(_guardTrap(0, trampoline25, false), { _jcoMaySuspend: false }),
+      ["39"]: Object.assign(_guardTrap(0, trampoline26, false), { _jcoMaySuspend: false }),
+      ["4"]: Object.assign(exports2.fd_tell, { _jcoMaySuspend: false }),
+      ["40"]: trampoline27,
+      ["41"]: Object.assign(_guardTrap(0, trampoline28, false), { _jcoMaySuspend: false }),
+      ["42"]: Object.assign(_guardTrap(0, trampoline29, false), { _jcoMaySuspend: false }),
+      ["43"]: trampoline30,
+      ["44"]: Object.assign(_guardTrap(0, trampoline31, false), { _jcoMaySuspend: false }),
+      ["45"]: Object.assign(_guardTrap(0, trampoline32, false), { _jcoMaySuspend: false }),
+      ["46"]: trampoline33,
+      ["47"]: Object.assign(_guardTrap(0, trampoline34, false), { _jcoMaySuspend: false }),
+      ["48"]: Object.assign(_guardTrap(0, trampoline35, false), { _jcoMaySuspend: false }),
+      ["49"]: trampoline36,
+      ["5"]: Object.assign(exports2.fd_filestat_get, { _jcoMaySuspend: false }),
+      ["50"]: trampoline37,
+      ["51"]: Object.assign(_guardTrap(0, trampoline38, false), { _jcoMaySuspend: false }),
+      ["52"]: Object.assign(_guardTrap(0, trampoline39, false), { _jcoMaySuspend: false }),
+      ["53"]: trampoline40,
+      ["54"]: trampoline41,
+      ["55"]: trampoline42,
+      ["56"]: trampoline43,
+      ["57"]: trampoline44,
+      ["58"]: Object.assign(_guardTrap(0, trampoline45, false), { _jcoMaySuspend: false }),
+      ["59"]: Object.assign(_guardTrap(0, trampoline46, false), { _jcoMaySuspend: false }),
+      ["6"]: Object.assign(exports2.clock_time_get, { _jcoMaySuspend: false }),
+      ["60"]: trampoline47,
+      ["61"]: Object.assign(_guardTrap(0, trampoline48, false), { _jcoMaySuspend: false }),
+      ["62"]: trampoline49,
+      ["63"]: Object.assign(_guardTrap(0, trampoline50, false), { _jcoMaySuspend: false }),
+      ["64"]: Object.assign(_guardTrap(0, trampoline51, false), { _jcoMaySuspend: false }),
+      ["65"]: Object.assign(_guardTrap(0, trampoline52, false), { _jcoMaySuspend: false }),
+      ["66"]: Object.assign(_guardTrap(0, trampoline53, false), { _jcoMaySuspend: false }),
+      ["67"]: trampoline54,
+      ["68"]: Object.assign(_guardTrap(0, trampoline55, false), { _jcoMaySuspend: false }),
+      ["69"]: Object.assign(_guardTrap(0, trampoline56, false), { _jcoMaySuspend: false }),
+      ["7"]: Object.assign(exports2.fd_datasync, { _jcoMaySuspend: false }),
+      ["70"]: trampoline57,
+      ["71"]: trampoline58,
+      ["72"]: trampoline59,
+      ["73"]: Object.assign(_guardTrap(0, trampoline60, false), { _jcoMaySuspend: false }),
+      ["74"]: Object.assign(_guardTrap(0, trampoline61, false), { _jcoMaySuspend: false }),
+      ["75"]: Object.assign(_guardTrap(0, trampoline62, false), { _jcoMaySuspend: false }),
+      ["76"]: Object.assign(_guardTrap(0, trampoline63, false), { _jcoMaySuspend: false }),
+      ["77"]: Object.assign(_guardTrap(0, trampoline64, false), { _jcoMaySuspend: false }),
+      ["8"]: Object.assign(exports2.fd_sync, { _jcoMaySuspend: false }),
+      ["9"]: exports2.poll_oneoff,
     },
   }));
   run023Run = WebAssembly.promising(exports2["wasi:cli/run@0.2.3#run"]);
@@ -20327,11 +20663,10 @@ function runNext(value) {
       ({ value, done } = gen.next(value));
     } while (!(value instanceof Promise) && !done);
     if (done) {
-      if (resolve) return resolve(value);
-      else return value;
+      return resolve ? resolve(value) : value;
     }
     if (!promise) promise = new Promise((_resolve, _reject) => (resolve = _resolve, reject= _reject));
-    value.then(nextVal => done ? resolve() : runNext(nextVal), e => reject(normalizeInstantiationError(e)));
+    value.then(runNext, e => reject(normalizeInstantiationError(e)));
   }
   catch (e) {
     e = normalizeInstantiationError(e);

@@ -54,3 +54,52 @@ mod describe_cache_clusters {
         assert_eq!(val["cacheClusters"].as_array().unwrap().len(), 0);
     }
 }
+
+mod describe_replication_groups {
+    use super::*;
+    use crate::elasticache::describe_replication_groups::{
+        DescribeReplicationGroups, describe_replication_groups,
+    };
+
+    #[test]
+    fn args_default() {
+        let args = DescribeReplicationGroups {
+            marker: None,
+            max_records: None,
+            replication_group_id: None,
+        };
+        assert!(args.replication_group_id.is_none());
+        assert!(args.marker.is_none());
+    }
+
+    #[async_test]
+    async fn list_empty() {
+        let xml_resp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DescribeReplicationGroupsResponse xmlns="http://elasticache.amazonaws.com/doc/2015-02-02/">
+    <DescribeReplicationGroupsResult>
+        <ReplicationGroups></ReplicationGroups>
+    </DescribeReplicationGroupsResult>
+</DescribeReplicationGroupsResponse>"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                xml_resp,
+                SmithyProtocol::AwsQuery,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_elasticache::Client::new(&config);
+        let result = describe_replication_groups(
+            &client,
+            DescribeReplicationGroups {
+                marker: None,
+                max_records: None,
+                replication_group_id: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert_eq!(val["replicationGroups"].as_array().unwrap().len(), 0);
+    }
+}

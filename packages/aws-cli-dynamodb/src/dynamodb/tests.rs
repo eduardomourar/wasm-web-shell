@@ -62,3 +62,40 @@ mod list_tables {
         assert_eq!(val["tableNames"].as_array().unwrap().len(), 3);
     }
 }
+
+mod describe_table {
+    use super::*;
+    use crate::dynamodb::describe_table::{DescribeTable, describe_table};
+
+    #[test]
+    fn args_default() {
+        let args = DescribeTable {
+            table_name: "users".to_string(),
+        };
+        assert_eq!(args.table_name, "users");
+    }
+
+    #[async_test]
+    async fn describe_success() {
+        let json_resp = r#"{"Table":{"TableName":"users","TableStatus":"ACTIVE"}}"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                json_resp,
+                SmithyProtocol::AwsJson1_0,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_dynamodb::Client::new(&config);
+        let result = describe_table(
+            &client,
+            DescribeTable {
+                table_name: "users".to_string(),
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert!(val["table"].as_str().unwrap().contains("users"));
+    }
+}

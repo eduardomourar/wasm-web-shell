@@ -6,12 +6,13 @@ use crate::s3::{
 };
 use crate::s3api::{
     get_object::{GetObject, get_object},
+    head_object::{HeadObject, head_object},
     list_buckets::{ListBuckets, list_buckets},
     list_objects::{ListObjects, list_objects},
 };
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum S3Commands {
@@ -24,6 +25,7 @@ enum S3Commands {
 #[derive(Debug, Clone, Subcommand)]
 enum S3apiCommands {
     GetObject(GetObject),
+    HeadObject(HeadObject),
     ListBuckets(ListBuckets),
     ListObjects(ListObjects),
 }
@@ -66,7 +68,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::S3 { command } => {
                     let config =
@@ -107,6 +109,9 @@ pub(crate) async fn run() -> Result<(), Error> {
                             Ok(None) => {}
                             Err(e) => eprintln!("{:?}", e),
                         },
+                        S3apiCommands::HeadObject(cfg) => {
+                            run_json_command!("s3", base_opts, aws_sdk_s3::Client, cfg, head_object)
+                        }
                         S3apiCommands::ListBuckets(cfg) => run_json_command!(
                             "s3",
                             base_opts,

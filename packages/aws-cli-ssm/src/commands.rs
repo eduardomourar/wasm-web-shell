@@ -1,15 +1,17 @@
+use crate::ssm::get_parameter::{GetParameter, get_parameter};
 use crate::ssm::{
     get_parameters_by_path::{GetParametersByPath, get_parameters_by_path},
     list_public_parameters::{ListPublicParameters, list_public_parameters},
 };
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum SsmCommands {
     GetParametersByPath(GetParametersByPath),
     ListPublicParameters(ListPublicParameters),
+    GetParameter(GetParameter),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -46,7 +48,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Ssm { command } => match command {
                     SsmCommands::ListPublicParameters(cfg) => run_json_command!(
@@ -63,6 +65,9 @@ pub(crate) async fn run() -> Result<(), Error> {
                         cfg,
                         get_parameters_by_path
                     ),
+                    SsmCommands::GetParameter(cfg) => {
+                        run_json_command!("ssm", base_opts, aws_sdk_ssm::Client, cfg, get_parameter)
+                    }
                 },
             };
         }
