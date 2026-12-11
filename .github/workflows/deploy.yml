@@ -16,6 +16,7 @@ jobs:
       contents: write
       id-token: write
       pages: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
 
@@ -33,6 +34,13 @@ jobs:
           npm run build
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
+      - name: Remove Previous Attempt's Pages Artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name == "github-pages") | .id' |
+            xargs -r -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/{}"
       - name: Upload Web Page Artifact
         uses: actions/upload-pages-artifact@v5
         with:
