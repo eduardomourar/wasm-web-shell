@@ -7788,6 +7788,163 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for option');
       }
     }
+    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'provideRegion',
+        getCallbackFn: () => null,
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    
+    const started = task.enterHost();
+    if (!started) {
+      _debugLog('[Instruction::CallInterface] failed to enter task', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+      });
+      // (the deadlock detector records why entry was given up on)
+      throw task.isErrored() ?? new Error("failed to enter task");
+    }
+    
+    let ret;
+    
+    
+    try {
+      ret = yield  _withGlobalCurrentThreadMetaAsync({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => {
+          const hostRet = provideRegion(variant1);
+          subtask?.setHostPendingResult(hostRet);
+          return hostRet;
+        }),
+      })
+      ;
+    } catch (err) {
+      
+      _debugLog('[Instruction::CallInterface] error during async call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    var variant3 = ret;
+    if (variant3 === null || variant3=== undefined) {
+      dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
+    } else {
+      const e = variant3;
+      dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
+      
+      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
+        const state = getOrCreateAsyncState(0);
+        const previousMayLeave = state.mayLeave;
+        const meta = _getGlobalCurrentThreadMeta(0);
+        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
+        const previousStorage = thread?.storage;
+        if (thread) { thread.storage = [0, 0]; }
+        state.mayLeave = false;
+        const restore = () => {
+          state.mayLeave = previousMayLeave;
+          if (thread) { thread.storage = previousStorage; }
+        };
+        let result;
+        try {
+          result = realloc0(...args);
+        } catch (err) {
+          restore();
+          throw err;
+        }
+        if (result && typeof result.then === 'function') {
+          return Promise.resolve(result).finally(restore);
+        }
+        restore();
+        return result;
+      }), memory0);
+      var ptr2= encodeRes.ptr;
+      var len2 = encodeRes.len;
+      
+      dataView(memory0).setUint32(((arg3 >>> 0)) + 8, len2, true);
+      dataView(memory0).setUint32(((arg3 >>> 0)) + 4, ptr2, true);
+    }
+    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"][Instruction::Return]', {
+      funcName: 'provide-region',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  });
+  _trampoline37.fnName = 'component:providers-adapter/providers#provideRegion';
+  _trampoline37.manuallyAsync = true;
+  
+  const _trampoline38 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
+    let variant1;
+    switch (arg0) {
+      case 0: {
+        variant1 = undefined;
+        break;
+      }
+      case 1: {
+        var ptr0 = (arg1 >>> 0) >>> 0;
+        var len0 = arg2 >>> 0;
+        
+        if (ptr0 > memory0.buffer.byteLength || len0 > Math.floor((memory0.buffer.byteLength - ptr0) / 1)) {
+          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
+        }
+        
+        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr0, len0));
+        variant1 = result0;
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
     _debugLog('[iface="component:providers-adapter/providers", function="provide-credentials"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
@@ -8068,164 +8225,7 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   });
-  _trampoline37.fnName = 'component:providers-adapter/providers#provideCredentials';
-  _trampoline37.manuallyAsync = true;
-  
-  const _trampoline38 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
-    let variant1;
-    switch (arg0) {
-      case 0: {
-        variant1 = undefined;
-        break;
-      }
-      case 1: {
-        var ptr0 = (arg1 >>> 0) >>> 0;
-        var len0 = arg2 >>> 0;
-        
-        if (ptr0 > memory0.buffer.byteLength || len0 > Math.floor((memory0.buffer.byteLength - ptr0) / 1)) {
-          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
-        }
-        
-        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr0, len0));
-        variant1 = result0;
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'provideRegion',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    
-    const started = task.enterHost();
-    if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-      });
-      // (the deadlock detector records why entry was given up on)
-      throw task.isErrored() ?? new Error("failed to enter task");
-    }
-    
-    let ret;
-    
-    
-    try {
-      ret = yield  _withGlobalCurrentThreadMetaAsync({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => {
-          const hostRet = provideRegion(variant1);
-          subtask?.setHostPendingResult(hostRet);
-          return hostRet;
-        }),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during async call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    var variant3 = ret;
-    if (variant3 === null || variant3=== undefined) {
-      dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
-    } else {
-      const e = variant3;
-      dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
-      
-      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
-      var ptr2= encodeRes.ptr;
-      var len2 = encodeRes.len;
-      
-      dataView(memory0).setUint32(((arg3 >>> 0)) + 8, len2, true);
-      dataView(memory0).setUint32(((arg3 >>> 0)) + 4, ptr2, true);
-    }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"][Instruction::Return]', {
-      funcName: 'provide-region',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  });
-  _trampoline38.fnName = 'component:providers-adapter/providers#provideRegion';
+  _trampoline38.fnName = 'component:providers-adapter/providers#provideCredentials';
   _trampoline38.manuallyAsync = true;
   
   const _trampoline39 = function(arg0) {
@@ -18327,57 +18327,16 @@ let gen= (function* _initGenerator () {
     })
     ],
     resultLowerFns: [
-    _lowerFlatResult({
+    _lowerFlatOption({
       caseMetas: [
-      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],['expiresAfter', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatU64, 8, 8, 1],
-        ],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-        payloadMaybeNull: false,
-      })
-      , 16, 8 ],['accountId', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-      } ), 72, 8, 8 ],
+      [ 'none', null, 0, 0, 0 ],
+      [ 'some', _lowerFlatStringAny, 8, 4, 2],
       ],
-      variantSize32: 72,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 13,
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      payloadMaybeNull: false,
     })
     ],
     hasResultPointer: true,
@@ -18410,57 +18369,16 @@ let gen= (function* _initGenerator () {
     })
     ],
     resultLowerFns: [
-    _lowerFlatResult({
+    _lowerFlatOption({
       caseMetas: [
-      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],['expiresAfter', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatU64, 8, 8, 1],
-        ],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-        payloadMaybeNull: false,
-      })
-      , 16, 8 ],['accountId', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-      } ), 72, 8, 8 ],
+      [ 'none', null, 0, 0, 0 ],
+      [ 'some', _lowerFlatStringAny, 8, 4, 2],
       ],
-      variantSize32: 72,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 13,
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      payloadMaybeNull: false,
     })
     ],
     hasResultPointer: true,
@@ -18494,16 +18412,57 @@ let gen= (function* _initGenerator () {
     })
     ],
     resultLowerFns: [
-    _lowerFlatOption({
+    _lowerFlatResult({
       caseMetas: [
-      [ 'none', null, 0, 0, 0 ],
-      [ 'some', _lowerFlatStringAny, 8, 4, 2],
+      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],['expiresAfter', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatU64, 8, 8, 1],
+        ],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+        payloadMaybeNull: false,
+      })
+      , 16, 8 ],['accountId', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+      } ), 72, 8, 8 ],
       ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      payloadMaybeNull: false,
+      variantSize32: 72,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 13,
     })
     ],
     hasResultPointer: true,
@@ -18536,16 +18495,57 @@ let gen= (function* _initGenerator () {
     })
     ],
     resultLowerFns: [
-    _lowerFlatOption({
+    _lowerFlatResult({
       caseMetas: [
-      [ 'none', null, 0, 0, 0 ],
-      [ 'some', _lowerFlatStringAny, 8, 4, 2],
+      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],['expiresAfter', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatU64, 8, 8, 1],
+        ],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+        payloadMaybeNull: false,
+      })
+      , 16, 8 ],['accountId', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+      } ), 72, 8, 8 ],
       ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      payloadMaybeNull: false,
+      variantSize32: 72,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 13,
     })
     ],
     hasResultPointer: true,
@@ -21626,8 +21626,8 @@ let gen= (function* _initGenerator () {
     ({ exports: exports0 } = yield instantiateCore(yield module1));
     ({ exports: exports1 } = yield instantiateCore(yield module0, {
       "component:providers-adapter/providers": {
-        "provide-credentials": Object.assign(exports0["0"], { _jcoMaySuspend: false }),
-        "provide-region": Object.assign(exports0["1"], { _jcoMaySuspend: false }),
+        "provide-credentials": Object.assign(exports0["1"], { _jcoMaySuspend: false }),
+        "provide-region": Object.assign(exports0["0"], { _jcoMaySuspend: false }),
       },
       "wasi:cli/environment@0.2.12": {
         "get-arguments": Object.assign(exports0["2"], { _jcoMaySuspend: false }),
