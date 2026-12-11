@@ -801,10 +801,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-cli-integration-tests"
-version = "0.0.1"
-
-[[package]]
 name = "aws-cli-kinesis"
 version = "0.0.1"
 dependencies = [
@@ -3985,6 +3981,10 @@ checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "integration-tests-aws-cli"
+version = "0.0.1"
 
 [[package]]
 name = "is_terminal_polyfill"

@@ -57,7 +57,7 @@ jobs:
           cargo bin --install
       - name: Build
         run: |
-          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 --workspace --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 --workspace --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
           cargo build -p wasi-engine
       - name: Upload build outputs
         # Lets the jobs that depend on `build` run the CLI without rebuilding it.
@@ -132,7 +132,7 @@ jobs:
           use-cross: false
 
   # Starts as soon as `build` succeeds and runs the composed components it produced against
-  # the AWS emulator. aws-cli-integration-tests has no dependencies and shells out to the
+  # the AWS emulator. integration-tests-aws-cli has no dependencies and shells out to the
   # wasi-engine binary, so this job never compiles any aws-cli-* crate or its aws-sdk-*
   # dependency tree.
   integration-tests:
@@ -161,7 +161,7 @@ jobs:
       - name: Test the composed WASM component against the AWS emulator
         run: |
           export RUST_LOG="trace,cranelift_codegen=off,cranelift_wasm=off,wasmtime_cranelift=off"
-          cargo test -p aws-cli-integration-tests
+          cargo test -p integration-tests-aws-cli
 
   # Starts as soon as `build` succeeds, in parallel with `lint` and `integration-tests`.
   # Each aws-cli-* crate's unit tests use tokio's real (non-wasm) runtime via #[tokio::test],
@@ -215,7 +215,7 @@ jobs:
       - name: Run unit tests
         run: |
           export RUST_TEST_NOCAPTURE=1
-          cargo test --workspace --exclude wasi-engine --exclude aws-cli-integration-tests --lib
+          cargo test --workspace --exclude wasi-engine --exclude integration-tests-aws-cli --lib
           cargo test -p simple-http-proxy --target wasm32-wasip2
 
   # Runs in parallel with the `build` job (no `needs:`, so both start

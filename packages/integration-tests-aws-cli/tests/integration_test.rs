@@ -92,6 +92,17 @@ fn assert_success(output: &Output) {
     );
 }
 
+/// Extracts the value of a top-level JSON string field from `aws` CLI output,
+/// e.g. `json_value(output, "KeyId")` for `{"KeyId": "abc123", ...}`.
+fn json_value(text: &str, key: &str) -> String {
+    let tokens: Vec<&str> = text.split('"').collect();
+    let idx = tokens
+        .iter()
+        .position(|t| *t == key)
+        .unwrap_or_else(|| panic!("{key:?} not found in: {text}"));
+    tokens[idx + 2].to_string()
+}
+
 fn unique_name(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -296,26 +307,65 @@ fn emulator_secretsmanager_list_secrets() {
 /// Every list or describe command that works without prior resources, with the top-level
 /// JSON key that its output must contain.
 const LIST_COMMANDS: &[(&[&str], &str)] = &[
+    (&["acm", "list-certificates"], "certificateSummaryList"),
+    (&["apigateway", "get-rest-apis"], "items"),
     (&["apigatewayv2", "get-apis"], "items"),
+    (&["appconfig", "list-applications"], "items"),
+    (
+        &[
+            "application-autoscaling",
+            "describe-scalable-targets",
+            "--service-namespace",
+            "ecs",
+        ],
+        "scalableTargets",
+    ),
+    (
+        &[
+            "application-autoscaling",
+            "describe-scaling-policies",
+            "--service-namespace",
+            "ecs",
+        ],
+        "scalingPolicies",
+    ),
     (&["athena", "list-work-groups"], "workGroups"),
+    (&["cloudformation", "list-stacks"], "stackSummaries"),
+    (&["cloudformation", "describe-stacks"], "stacks"),
     (&["cloudfront", "list-distributions"], "distributionList"),
     (&["cloudtrail", "lookup-events"], "events"),
+    (&["cloudtrail", "describe-trails"], "trailList"),
     (&["cloudwatch", "list-metrics"], "metrics"),
     (&["cloudwatch", "describe-alarms"], "metricAlarms"),
+    (&["cloudwatch", "list-dashboards"], "dashboardEntries"),
     (
         &["cognito-idp", "list-user-pools", "--max-results", "10"],
         "userPools",
     ),
     (&["configservice", "describe-config-rules"], "configRules"),
+    (
+        &["configservice", "describe-configuration-recorders"],
+        "configurationRecorders",
+    ),
+    (&["dsql", "list-clusters"], "clusters"),
     (&["dynamodb", "list-tables"], "tableNames"),
     (&["ec2", "describe-instances"], "reservations"),
     (&["ec2", "describe-vpcs"], "vpcs"),
     (&["ec2", "describe-subnets"], "subnets"),
     (&["ec2", "describe-security-groups"], "securityGroups"),
+    (&["ec2", "describe-images"], "images"),
+    (&["ec2", "describe-key-pairs"], "keyPairs"),
+    (&["ecr", "describe-repositories"], "repositories"),
     (&["ecs", "list-clusters"], "clusterArns"),
+    (&["ecs", "describe-clusters"], "clusters"),
     (&["efs", "describe-file-systems"], "fileSystems"),
+    (&["efs", "describe-access-points"], "accessPoints"),
     (&["eks", "list-clusters"], "clusters"),
     (&["elasticache", "describe-cache-clusters"], "cacheClusters"),
+    (
+        &["elasticache", "describe-replication-groups"],
+        "replicationGroups",
+    ),
     (&["elbv2", "describe-load-balancers"], "loadBalancers"),
     (&["elbv2", "describe-target-groups"], "targetGroups"),
     (&["events", "list-rules"], "rules"),
@@ -326,14 +376,24 @@ const LIST_COMMANDS: &[(&[&str], &str)] = &[
     (&["iam", "list-users"], "users"),
     (&["iam", "list-roles"], "roles"),
     (&["iam", "list-policies"], "policies"),
+    (&["iam", "get-user"], "user"),
+    (&["kinesis", "list-streams"], "streamNames"),
     (&["kms", "list-keys"], "keys"),
     (&["lambda", "list-functions"], "functions"),
     (&["logs", "list-log-groups"], "logGroups"),
+    (&["opensearch", "list-domain-names"], "domainNames"),
+    (&["payment-cryptography", "list-keys"], "keys"),
     (&["rds", "describe-db-instances"], "dbInstances"),
+    (&["rds", "describe-db-clusters"], "dbClusters"),
     (&["redshift", "describe-clusters"], "clusters"),
+    (&["redshift", "describe-cluster-snapshots"], "snapshots"),
     (&["route53", "list-hosted-zones"], "hostedZones"),
     (&["s3api", "list-buckets"], "buckets"),
+    (&["sagemaker", "list-models"], "models"),
+    (&["sagemaker", "list-endpoints"], "endpoints"),
+    (&["scheduler", "list-schedules"], "schedules"),
     (&["secretsmanager", "list-secrets"], "secretList"),
+    (&["ses", "list-identities"], "identities"),
     (&["sns", "list-subscriptions"], "subscriptions"),
     (&["sns", "list-topics"], "topics"),
     (&["sqs", "list-queues"], "queueUrls"),
@@ -341,6 +401,7 @@ const LIST_COMMANDS: &[(&[&str], &str)] = &[
         &["ssm", "get-parameters-by-path", "--path", "/"],
         "parameters",
     ),
+    (&["stepfunctions", "list-state-machines"], "stateMachines"),
 ];
 
 #[test]
@@ -398,4 +459,380 @@ fn emulator_ecs_list_services_and_tasks() {
             stdout(&output)
         );
     }
+}
+
+/// The remaining tests cover get-by-id operations, each needing a resource the host `aws`
+/// CLI creates first.
+
+#[test]
+fn emulator_kms_describe_key() {
+    let output = host_aws(&["kms", "create-key", "--description", "wws-test-key"]);
+    assert_success(&output);
+    let key_id = json_value(&stdout(&output), "KeyId");
+    let _key = Resource {
+        cleanup: vec![
+            "kms".into(),
+            "schedule-key-deletion".into(),
+            "--key-id".into(),
+            key_id.clone(),
+            "--pending-window-in-days".into(),
+            "7".into(),
+        ],
+    };
+    let described = cli(&["kms", "describe-key", "--key-id", &key_id]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains(&key_id),
+        "{}",
+        stdout(&described)
+    );
+}
+
+#[test]
+fn emulator_sqs_get_queue_attributes() {
+    let queue = unique_name("wws-queue-attrs");
+    let queue_url = {
+        let output = host_aws(&["sqs", "create-queue", "--queue-name", &queue]);
+        assert_success(&output);
+        stdout(&output)
+            .split('"')
+            .find(|part| part.starts_with("http"))
+            .expect("queue URL in create-queue output")
+            .to_string()
+    };
+    let _queue = Resource {
+        cleanup: vec![
+            "sqs".into(),
+            "delete-queue".into(),
+            "--queue-url".into(),
+            queue_url.clone(),
+        ],
+    };
+    let output = cli(&["sqs", "get-queue-attributes", "--queue-url", &queue_url]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("\"attributes\":"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn emulator_sns_get_topic_attributes() {
+    let topic = unique_name("wws-topic-attrs");
+    let output = host_aws(&["sns", "create-topic", "--name", &topic]);
+    assert_success(&output);
+    let topic_arn = stdout(&output)
+        .split('"')
+        .find(|part| part.starts_with("arn:"))
+        .expect("topic ARN in create-topic output")
+        .to_string();
+    let _topic = Resource {
+        cleanup: vec![
+            "sns".into(),
+            "delete-topic".into(),
+            "--topic-arn".into(),
+            topic_arn.clone(),
+        ],
+    };
+    let output = cli(&["sns", "get-topic-attributes", "--topic-arn", &topic_arn]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("\"attributes\":"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn emulator_secretsmanager_describe_secret() {
+    let secret = unique_name("wws-secret-describe");
+    let _secret = Resource::create(
+        &[
+            "secretsmanager",
+            "create-secret",
+            "--name",
+            &secret,
+            "--secret-string",
+            "value",
+        ],
+        &[
+            "secretsmanager",
+            "delete-secret",
+            "--secret-id",
+            &secret,
+            "--force-delete-without-recovery",
+        ],
+    );
+    let output = cli(&["secretsmanager", "describe-secret", "--secret-id", &secret]);
+    assert_success(&output);
+    assert!(stdout(&output).contains(&secret), "{}", stdout(&output));
+}
+
+#[test]
+fn emulator_route53_get_hosted_zone() {
+    let zone_name = format!("{}.example.com.", unique_name("wws-zone"));
+    let caller_ref = unique_name("wws-ref");
+    let output = host_aws(&[
+        "route53",
+        "create-hosted-zone",
+        "--name",
+        &zone_name,
+        "--caller-reference",
+        &caller_ref,
+    ]);
+    assert_success(&output);
+    let zone_id = json_value(&stdout(&output), "Id");
+    let _zone = Resource {
+        cleanup: vec![
+            "route53".into(),
+            "delete-hosted-zone".into(),
+            "--id".into(),
+            zone_id.clone(),
+        ],
+    };
+    let described = cli(&["route53", "get-hosted-zone", "--id", &zone_id]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains("\"hostedZone\":"),
+        "{}",
+        stdout(&described)
+    );
+}
+
+#[test]
+fn emulator_logs_describe_log_streams() {
+    let group = unique_name("wws-log-group");
+    let _group = Resource::create(
+        &["logs", "create-log-group", "--log-group-name", &group],
+        &["logs", "delete-log-group", "--log-group-name", &group],
+    );
+    let output = cli(&["logs", "describe-log-streams", "--log-group-name", &group]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("\"logStreams\":"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn emulator_glacier_describe_vault() {
+    let vault = unique_name("wws-vault");
+    let _vault = Resource::create(
+        &[
+            "glacier",
+            "create-vault",
+            "--vault-name",
+            &vault,
+            "--account-id",
+            "-",
+        ],
+        &[
+            "glacier",
+            "delete-vault",
+            "--vault-name",
+            &vault,
+            "--account-id",
+            "-",
+        ],
+    );
+    let output = cli(&[
+        "glacier",
+        "describe-vault",
+        "--vault-name",
+        &vault,
+        "--account-id",
+        "-",
+    ]);
+    assert_success(&output);
+    assert!(stdout(&output).contains(&vault), "{}", stdout(&output));
+}
+
+#[test]
+fn emulator_events_describe_rule() {
+    let rule = unique_name("wws-rule");
+    let _rule = Resource::create(
+        &[
+            "events",
+            "put-rule",
+            "--name",
+            &rule,
+            "--event-pattern",
+            "{\"source\":[\"wws.test\"]}",
+        ],
+        &["events", "delete-rule", "--name", &rule],
+    );
+    let output = cli(&["events", "describe-rule", "--name", &rule]);
+    assert_success(&output);
+    assert!(stdout(&output).contains(&rule), "{}", stdout(&output));
+}
+
+#[test]
+fn emulator_s3api_head_object() {
+    let bucket = unique_name("wws-head");
+    let _bucket = Resource::create(
+        &["s3api", "create-bucket", "--bucket", &bucket],
+        &["s3", "rb", &format!("s3://{bucket}"), "--force"],
+    );
+    let key = "head-test.txt";
+    let body_path = format!("/tmp/{bucket}-head-body.txt");
+    std::fs::write(&body_path, "head object body\n").unwrap();
+    let put = host_aws(&[
+        "s3api",
+        "put-object",
+        "--bucket",
+        &bucket,
+        "--key",
+        key,
+        "--body",
+        &body_path,
+    ]);
+    std::fs::remove_file(&body_path).ok();
+    assert_success(&put);
+    let output = cli(&["s3api", "head-object", "--bucket", &bucket, "--key", key]);
+    assert_success(&output);
+    assert!(stdout(&output).contains('{'), "{}", stdout(&output));
+}
+
+#[test]
+fn emulator_ecr_describe_images() {
+    let repo = unique_name("wws-repo");
+    let _repo = Resource::create(
+        &["ecr", "create-repository", "--repository-name", &repo],
+        &[
+            "ecr",
+            "delete-repository",
+            "--repository-name",
+            &repo,
+            "--force",
+        ],
+    );
+    let output = cli(&["ecr", "describe-images", "--repository-name", &repo]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("\"imageDetails\":"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn emulator_acm_describe_certificate() {
+    let domain = format!("{}.example.com", unique_name("wws-cert"));
+    let output = host_aws(&[
+        "acm",
+        "request-certificate",
+        "--domain-name",
+        &domain,
+        "--validation-method",
+        "DNS",
+    ]);
+    assert_success(&output);
+    let cert_arn = json_value(&stdout(&output), "CertificateArn");
+    let _cert = Resource {
+        cleanup: vec![
+            "acm".into(),
+            "delete-certificate".into(),
+            "--certificate-arn".into(),
+            cert_arn.clone(),
+        ],
+    };
+    let described = cli(&[
+        "acm",
+        "describe-certificate",
+        "--certificate-arn",
+        &cert_arn,
+    ]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains(&domain),
+        "{}",
+        stdout(&described)
+    );
+}
+
+#[test]
+fn emulator_dsql_get_cluster() {
+    let output = host_aws(&["dsql", "create-cluster"]);
+    assert_success(&output);
+    let identifier = json_value(&stdout(&output), "identifier");
+    let _cluster = Resource {
+        cleanup: vec![
+            "dsql".into(),
+            "delete-cluster".into(),
+            "--identifier".into(),
+            identifier.clone(),
+        ],
+    };
+    let described = cli(&["dsql", "get-cluster", "--identifier", &identifier]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains(&identifier),
+        "{}",
+        stdout(&described)
+    );
+}
+
+#[test]
+fn emulator_ses_get_identity_verification_attributes() {
+    let email = format!("{}@example.com", unique_name("wws-ses"));
+    let _identity = Resource::create(
+        &["ses", "verify-email-identity", "--email-address", &email],
+        &["ses", "delete-identity", "--identity", &email],
+    );
+    let output = cli(&[
+        "ses",
+        "get-identity-verification-attributes",
+        "--identities",
+        &email,
+    ]);
+    assert_success(&output);
+    assert!(stdout(&output).contains(&email), "{}", stdout(&output));
+}
+
+#[test]
+fn emulator_apigateway_get_rest_api() {
+    let api_name = unique_name("wws-api");
+    let output = host_aws(&["apigateway", "create-rest-api", "--name", &api_name]);
+    assert_success(&output);
+    let api_id = json_value(&stdout(&output), "id");
+    let _api = Resource {
+        cleanup: vec![
+            "apigateway".into(),
+            "delete-rest-api".into(),
+            "--rest-api-id".into(),
+            api_id.clone(),
+        ],
+    };
+    let described = cli(&["apigateway", "get-rest-api", "--rest-api-id", &api_id]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains(&api_name),
+        "{}",
+        stdout(&described)
+    );
+}
+
+#[test]
+fn emulator_appconfig_get_application() {
+    let app_name = unique_name("wws-appconfig");
+    let output = host_aws(&["appconfig", "create-application", "--name", &app_name]);
+    assert_success(&output);
+    let app_id = json_value(&stdout(&output), "Id");
+    let _app = Resource {
+        cleanup: vec![
+            "appconfig".into(),
+            "delete-application".into(),
+            "--application-id".into(),
+            app_id.clone(),
+        ],
+    };
+    let described = cli(&["appconfig", "get-application", "--application-id", &app_id]);
+    assert_success(&described);
+    assert!(
+        stdout(&described).contains(&app_name),
+        "{}",
+        stdout(&described)
+    );
 }

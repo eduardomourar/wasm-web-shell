@@ -23,10 +23,10 @@ This is a WebAssembly-based web shell that runs AWS CLI commands directly in the
 cargo build
 
 # Build only WASM components (excluding wasi-engine)
-cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
 
 # Run tests for WASM components
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
 
 # Run the wasi-engine locally (native wasmtime execution)
 cd packages/wasi-engine
@@ -205,11 +205,11 @@ Tests use `#[wstd::test]` attribute (not standard `#[tokio::test]`) for WASI com
 
 ```bash
 # Run all component tests
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
 
 # Run with verbose logging
 RUST_LOG=trace RUST_BACKTRACE=1 WASMTIME_BACKTRACE_DETAILS=1 \
-  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
 
 # Run a specific test
 cargo component test -p aws-cli-sts -- default_config
@@ -523,7 +523,7 @@ Caching strategy includes cargo registry, target directory, and cargo-run-bin to
 
 ## Integration Tests
 
-`packages/aws-cli-integration-tests/tests/integration_test.rs` runs the composed CLI against the
+`packages/integration-tests-aws-cli/tests/integration_test.rs` runs the composed CLI against the
 [AWS emulator](https://xsavikx.github.io/aws-emulator-docker/).
 
 - Locally: `make test-integration` starts the Docker image, runs the tests, and stops the container.
