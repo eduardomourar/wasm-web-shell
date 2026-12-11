@@ -1,3 +1,4 @@
+use crate::sns::get_topic_attributes::{GetTopicAttributes, get_topic_attributes};
 use crate::sns::{
     list_subscriptions::{ListSubscriptions, list_subscriptions},
     list_topics::{ListTopics, list_topics},
@@ -10,6 +11,7 @@ use clap::{Parser, Subcommand};
 enum SnsCommands {
     ListTopics(ListTopics),
     ListSubscriptions(ListSubscriptions),
+    GetTopicAttributes(GetTopicAttributes),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -58,6 +60,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_sns::Client,
                         cfg,
                         list_subscriptions
+                    ),
+                    SnsCommands::GetTopicAttributes(cfg) => run_json_command!(
+                        "sns",
+                        base_opts,
+                        aws_sdk_sns::Client,
+                        cfg,
+                        get_topic_attributes
                     ),
                 },
             };

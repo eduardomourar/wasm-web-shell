@@ -1,3 +1,4 @@
+use crate::logs::describe_log_streams::{DescribeLogStreams, describe_log_streams};
 use crate::logs::list_log_groups::{ListLogGroups, list_log_groups};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum LogsCommands {
     ListLogGroups(ListLogGroups),
+    DescribeLogStreams(DescribeLogStreams),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_cloudwatchlogs::Client,
                         cfg,
                         list_log_groups
+                    ),
+                    LogsCommands::DescribeLogStreams(cfg) => run_json_command!(
+                        "logs",
+                        base_opts,
+                        aws_sdk_cloudwatchlogs::Client,
+                        cfg,
+                        describe_log_streams
                     ),
                 },
             };

@@ -6,6 +6,7 @@ use crate::s3::{
 };
 use crate::s3api::{
     get_object::{GetObject, get_object},
+    head_object::{HeadObject, head_object},
     list_buckets::{ListBuckets, list_buckets},
     list_objects::{ListObjects, list_objects},
 };
@@ -24,6 +25,7 @@ enum S3Commands {
 #[derive(Debug, Clone, Subcommand)]
 enum S3apiCommands {
     GetObject(GetObject),
+    HeadObject(HeadObject),
     ListBuckets(ListBuckets),
     ListObjects(ListObjects),
 }
@@ -107,6 +109,9 @@ pub(crate) async fn run() -> Result<(), Error> {
                             Ok(None) => {}
                             Err(e) => eprintln!("{:?}", e),
                         },
+                        S3apiCommands::HeadObject(cfg) => {
+                            run_json_command!("s3", base_opts, aws_sdk_s3::Client, cfg, head_object)
+                        }
                         S3apiCommands::ListBuckets(cfg) => run_json_command!(
                             "s3",
                             base_opts,

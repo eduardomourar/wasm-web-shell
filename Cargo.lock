@@ -155,6 +155,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-cli-acm"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-acm",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-apigateway"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-apigateway",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-apigatewayv2"
 version = "0.0.1"
 dependencies = [
@@ -180,6 +230,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-cli-appconfig"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-appconfig",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-application-autoscaling"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-applicationautoscaling",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-athena"
 version = "0.0.1"
 dependencies = [
@@ -188,6 +288,31 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-athena",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-cloudformation"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudformation",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
@@ -280,6 +405,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-cli-codebuild"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-codebuild",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-cognito-idp"
 version = "0.0.1"
 dependencies = [
@@ -351,6 +501,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-cli-dsql"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-dsql",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-dynamodb"
 version = "0.0.1"
 dependencies = [
@@ -384,6 +559,31 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ec2",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-ecr"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ecr",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
@@ -605,6 +805,31 @@ name = "aws-cli-integration-tests"
 version = "0.0.1"
 
 [[package]]
+name = "aws-cli-kinesis"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-kinesis",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-kms"
 version = "0.0.1"
 dependencies = [
@@ -663,6 +888,56 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudwatchlogs",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-opensearch"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-opensearch",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-payment-cryptography"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-paymentcryptography",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
@@ -780,6 +1055,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-cli-sagemaker"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sagemaker",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-scheduler"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-scheduler",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
 name = "aws-cli-secretsmanager"
 version = "0.0.1"
 dependencies = [
@@ -788,6 +1113,31 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-secretsmanager",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-ses"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ses",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
@@ -863,6 +1213,31 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ssm",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wit-bindgen-rt",
+ "wstd",
+]
+
+[[package]]
+name = "aws-cli-stepfunctions"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-cli-common",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sfn",
  "aws-smithy-async",
  "aws-smithy-http-client",
  "aws-smithy-runtime",
@@ -969,10 +1344,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-acm"
+version = "1.130.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b678f101b54f6ab48e49add67fe0232dbdf2d76fa02b53f805df62aed53e4299"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-apigateway"
+version = "1.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87b14a27a32a374c7c248fb41de9e59fdef15266ec437af168ef6f8730fb9966"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-apigatewayv2"
 version = "1.126.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33e07b4b52ea102cc482254498e83cdba57bd10a30775eef29d00241d2701ae"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-appconfig"
+version = "1.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f933d20f3cc002140a121448af60403aad2d48677d50870a3d60c8df4c8aa735"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-applicationautoscaling"
+version = "1.130.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7be5a00c8b182879a989a05926b2bb121bb9aa0bc7cf8151ee70049a56e0a3e6"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1012,6 +1483,32 @@ dependencies = [
  "aws-smithy-types",
  "aws-types",
  "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-cloudformation"
+version = "1.142.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e209634b5da12b43a563a537f2f39b052cbbf5eaf83c6bed2fa18c21106866f"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand 2.5.0",
+ "http 1.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -1117,6 +1614,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-codebuild"
+version = "1.149.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d475a5735e74f4b3d0593ddf4dff737cf09f26378df0bd22d92247b361b9db"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-cbor",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-cognitoidentityprovider"
 version = "1.152.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1160,6 +1681,31 @@ dependencies = [
  "fastrand 2.5.0",
  "regex-lite",
  "tracing",
+]
+
+[[package]]
+name = "aws-sdk-dsql"
+version = "1.83.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c59bfcdf01abbc1a3230f3f9d984c715cdeb2e5f457bd9e970683f0703a9647a"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sigv4",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1210,6 +1756,29 @@ dependencies = [
  "aws-types",
  "fastrand 2.5.0",
  "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-ecr"
+version = "1.142.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b10f96fb1297047954e51080af6d9d21383f6e52a13cd2a5238e827a677b7441"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -1419,6 +1988,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-kinesis"
+version = "1.133.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d661c465345704b59c358962627d54b49a2757d0e449f0a91eb0e8fbfdf8ba84"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-eventstream",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-kms"
 version = "1.133.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1463,6 +2056,54 @@ dependencies = [
  "bytes",
  "fastrand 2.5.0",
  "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-opensearch"
+version = "1.160.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf3ee8fe304175e80c1aa45255444ab9d6fb7de8894c48bfa49366291ad9b0ef"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-paymentcryptography"
+version = "1.133.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e27a5ccdcf60642e88c5d3c39135b8f871b7b79fc67654819fa0f2121f2f01d"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -1583,10 +2224,107 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-sagemaker"
+version = "1.257.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcf08c046116dac2ea125403bf92009cb1b411454915e51e3e8d675383f64641"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-scheduler"
+version = "1.123.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23496842f855fe5d122a82e133337096f3899a97813643e0cbe42bb7bd229919"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-secretsmanager"
 version = "1.129.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43d14c0a60caaf1f70fdd21fe4d1c4be5ddf5f3e6a467fbec30ffb90a970073a"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-ses"
+version = "1.126.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aca61ca41e61eb22b605d5d4cb9b2bbc439652397604c23da485feb847a6c85c"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand 2.5.0",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-sfn"
+version = "1.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "684eb0e43a50a92ac8eea6fafba5ed3b0ecc60b697f088f0efef5a6424110ebd"
 dependencies = [
  "arc-swap",
  "aws-credential-types",

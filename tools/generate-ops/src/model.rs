@@ -363,6 +363,11 @@ impl SmithyModel {
                     FieldType::NestedObject
                 }
             }
+            // Maps (e.g. tags: HashMap<String, String>) don't have a simple
+            // scalar Rust representation on the SDK types, so treat them
+            // like a nested object: debug-formatted in output, skipped from
+            // CLI args.
+            Some("map") => FieldType::NestedObject,
             _ => {
                 // Check if it has members (enum-like union in Smithy 2.0)
                 if shape.get("members").is_some()
@@ -396,12 +401,17 @@ fn to_snake_case(s: &str) -> String {
         if ch.is_uppercase() {
             let prev_upper = i > 0 && chars[i - 1].is_uppercase();
             let next_lower = i + 1 < chars.len() && chars[i + 1].is_lowercase();
+            // A trailing lowercase "s" right at the end of the string is a
+            // plural suffix on the acronym itself (e.g. "VPCs" -> "vpcs",
+            // "ARNs" -> "arns"), not the start of a new word — don't split.
+            let trailing_plural_s =
+                next_lower && i + 2 == chars.len() && chars[i + 1] == 's';
             // Insert underscore before:
             // - a capital that follows a lowercase (camelCase boundary)
             // - a capital that starts a new word after an acronym (e.g. "ID" -> last char before lowercase)
             if i > 0 && !prev_upper {
                 result.push('_');
-            } else if i > 0 && prev_upper && next_lower {
+            } else if i > 0 && prev_upper && next_lower && !trailing_plural_s {
                 // End of acronym: "XMLParser" -> "xml_parser"
                 result.push('_');
             }

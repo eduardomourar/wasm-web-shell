@@ -1,3 +1,4 @@
+use crate::glacier::describe_vault::{DescribeVault, describe_vault};
 use crate::glacier::list_vaults::{ListVaults, list_vaults};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum GlacierCommands {
     ListVaults(ListVaults),
+    DescribeVault(DescribeVault),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_glacier::Client,
                         cfg,
                         list_vaults
+                    ),
+                    GlacierCommands::DescribeVault(cfg) => run_json_command!(
+                        "glacier",
+                        base_opts,
+                        aws_sdk_glacier::Client,
+                        cfg,
+                        describe_vault
                     ),
                 },
             };

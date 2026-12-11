@@ -1,3 +1,4 @@
+use crate::secretsmanager::describe_secret::{DescribeSecret, describe_secret};
 use crate::secretsmanager::list_secrets::{ListSecrets, list_secrets};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum SecretsmanagerCommands {
     ListSecrets(ListSecrets),
+    DescribeSecret(DescribeSecret),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_secretsmanager::Client,
                         cfg,
                         list_secrets
+                    ),
+                    SecretsmanagerCommands::DescribeSecret(cfg) => run_json_command!(
+                        "secretsmanager",
+                        base_opts,
+                        aws_sdk_secretsmanager::Client,
+                        cfg,
+                        describe_secret
                     ),
                 },
             };

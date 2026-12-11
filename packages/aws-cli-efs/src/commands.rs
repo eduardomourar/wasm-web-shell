@@ -1,3 +1,4 @@
+use crate::efs::describe_access_points::{DescribeAccessPoints, describe_access_points};
 use crate::efs::describe_file_systems::{DescribeFileSystems, describe_file_systems};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum EfsCommands {
     DescribeFileSystems(DescribeFileSystems),
+    DescribeAccessPoints(DescribeAccessPoints),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_efs::Client,
                         cfg,
                         describe_file_systems
+                    ),
+                    EfsCommands::DescribeAccessPoints(cfg) => run_json_command!(
+                        "elasticfilesystem",
+                        base_opts,
+                        aws_sdk_efs::Client,
+                        cfg,
+                        describe_access_points
                     ),
                 },
             };

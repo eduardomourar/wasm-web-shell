@@ -1,3 +1,5 @@
+use crate::ec2::describe_images::{DescribeImages, describe_images};
+use crate::ec2::describe_key_pairs::{DescribeKeyPairs, describe_key_pairs};
 use crate::ec2::{
     describe_instances::{DescribeInstances, describe_instances},
     describe_security_groups::{DescribeSecurityGroups, describe_security_groups},
@@ -14,6 +16,8 @@ enum Ec2Commands {
     DescribeVpcs(DescribeVpcs),
     DescribeSubnets(DescribeSubnets),
     DescribeSecurityGroups(DescribeSecurityGroups),
+    DescribeImages(DescribeImages),
+    DescribeKeyPairs(DescribeKeyPairs),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -76,6 +80,20 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_ec2::Client,
                         cfg,
                         describe_security_groups
+                    ),
+                    Ec2Commands::DescribeImages(cfg) => run_json_command!(
+                        "ec2",
+                        base_opts,
+                        aws_sdk_ec2::Client,
+                        cfg,
+                        describe_images
+                    ),
+                    Ec2Commands::DescribeKeyPairs(cfg) => run_json_command!(
+                        "ec2",
+                        base_opts,
+                        aws_sdk_ec2::Client,
+                        cfg,
+                        describe_key_pairs
                     ),
                 },
             };

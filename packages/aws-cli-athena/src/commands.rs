@@ -1,3 +1,6 @@
+use crate::athena::get_query_execution::{GetQueryExecution, get_query_execution};
+use crate::athena::get_work_group::{GetWorkGroup, get_work_group};
+use crate::athena::list_query_executions::{ListQueryExecutions, list_query_executions};
 use crate::athena::list_work_groups::{ListWorkGroups, list_work_groups};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +9,9 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum AthenaCommands {
     ListWorkGroups(ListWorkGroups),
+    GetWorkGroup(GetWorkGroup),
+    ListQueryExecutions(ListQueryExecutions),
+    GetQueryExecution(GetQueryExecution),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +57,27 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_athena::Client,
                         cfg,
                         list_work_groups
+                    ),
+                    AthenaCommands::GetWorkGroup(cfg) => run_json_command!(
+                        "athena",
+                        base_opts,
+                        aws_sdk_athena::Client,
+                        cfg,
+                        get_work_group
+                    ),
+                    AthenaCommands::ListQueryExecutions(cfg) => run_json_command!(
+                        "athena",
+                        base_opts,
+                        aws_sdk_athena::Client,
+                        cfg,
+                        list_query_executions
+                    ),
+                    AthenaCommands::GetQueryExecution(cfg) => run_json_command!(
+                        "athena",
+                        base_opts,
+                        aws_sdk_athena::Client,
+                        cfg,
+                        get_query_execution
                     ),
                 },
             };

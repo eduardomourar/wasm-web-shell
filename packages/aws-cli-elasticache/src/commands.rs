@@ -1,4 +1,7 @@
 use crate::elasticache::describe_cache_clusters::{DescribeCacheClusters, describe_cache_clusters};
+use crate::elasticache::describe_replication_groups::{
+    DescribeReplicationGroups, describe_replication_groups,
+};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
@@ -6,6 +9,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum ElasticacheCommands {
     DescribeCacheClusters(DescribeCacheClusters),
+    DescribeReplicationGroups(DescribeReplicationGroups),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +55,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_elasticache::Client,
                         cfg,
                         describe_cache_clusters
+                    ),
+                    ElasticacheCommands::DescribeReplicationGroups(cfg) => run_json_command!(
+                        "elasticache",
+                        base_opts,
+                        aws_sdk_elasticache::Client,
+                        cfg,
+                        describe_replication_groups
                     ),
                 },
             };

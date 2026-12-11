@@ -1,3 +1,4 @@
+use crate::kms::describe_key::{DescribeKey, describe_key};
 use crate::kms::list_keys::{ListKeys, list_keys};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum KmsCommands {
     ListKeys(ListKeys),
+    DescribeKey(DescribeKey),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -47,6 +49,9 @@ pub(crate) async fn run() -> Result<(), Error> {
                 Commands::Kms { command } => match command {
                     KmsCommands::ListKeys(cfg) => {
                         run_json_command!("kms", base_opts, aws_sdk_kms::Client, cfg, list_keys)
+                    }
+                    KmsCommands::DescribeKey(cfg) => {
+                        run_json_command!("kms", base_opts, aws_sdk_kms::Client, cfg, describe_key)
                     }
                 },
             };

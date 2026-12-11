@@ -1,3 +1,4 @@
+use crate::rds::describe_db_clusters::{DescribeDbClusters, describe_db_clusters};
 use crate::rds::describe_db_instances::{DescribeDbInstances, describe_db_instances};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum RdsCommands {
     DescribeDbInstances(DescribeDbInstances),
+    DescribeDbClusters(DescribeDbClusters),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_rds::Client,
                         cfg,
                         describe_db_instances
+                    ),
+                    RdsCommands::DescribeDbClusters(cfg) => run_json_command!(
+                        "rds",
+                        base_opts,
+                        aws_sdk_rds::Client,
+                        cfg,
+                        describe_db_clusters
                     ),
                 },
             };

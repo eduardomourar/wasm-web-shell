@@ -1,3 +1,4 @@
+use crate::ssm::get_parameter::{GetParameter, get_parameter};
 use crate::ssm::{
     get_parameters_by_path::{GetParametersByPath, get_parameters_by_path},
     list_public_parameters::{ListPublicParameters, list_public_parameters},
@@ -10,6 +11,7 @@ use clap::{Parser, Subcommand};
 enum SsmCommands {
     GetParametersByPath(GetParametersByPath),
     ListPublicParameters(ListPublicParameters),
+    GetParameter(GetParameter),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -63,6 +65,9 @@ pub(crate) async fn run() -> Result<(), Error> {
                         cfg,
                         get_parameters_by_path
                     ),
+                    SsmCommands::GetParameter(cfg) => {
+                        run_json_command!("ssm", base_opts, aws_sdk_ssm::Client, cfg, get_parameter)
+                    }
                 },
             };
         }

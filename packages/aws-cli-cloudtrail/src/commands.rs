@@ -1,3 +1,4 @@
+use crate::cloudtrail::describe_trails::{DescribeTrails, describe_trails};
 use crate::cloudtrail::lookup_events::{LookupEvents, lookup_events};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -5,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Debug, Clone, Subcommand)]
 enum CloudtrailCommands {
+    DescribeTrails(DescribeTrails),
     LookupEvents(LookupEvents),
 }
 
@@ -45,6 +47,13 @@ pub(crate) async fn run() -> Result<(), Error> {
             aws_cli_common::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Cloudtrail { command } => match command {
+                    CloudtrailCommands::DescribeTrails(cfg) => run_json_command!(
+                        "cloudtrail",
+                        base_opts,
+                        aws_sdk_cloudtrail::Client,
+                        cfg,
+                        describe_trails
+                    ),
                     CloudtrailCommands::LookupEvents(cfg) => run_json_command!(
                         "cloudtrail",
                         base_opts,

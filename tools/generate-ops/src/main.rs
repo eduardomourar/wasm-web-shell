@@ -1,9 +1,21 @@
-//! Code generator for AWS CLI operations using Smithy models.
+//! Code generator for AWS CLI operation implementations using Smithy models.
 //!
-//! 1. Reads aws-cli-operations.csv
+//! 1. Reads aws-cli-operations.csv (service,operation pairs)
 //! 2. Downloads Smithy JSON models from github.com/awslabs/aws-sdk-rust
 //! 3. Parses input/output shapes for each operation
-//! 4. Generates proper Rust source with correct args and response fields
+//! 4. Writes `packages/aws-cli-<service>/src/<service>/<operation>.rs` with
+//!    correct args and response fields inferred from the real SDK shapes
+//!
+//! 5. Wires each new operation into that service's `mod.rs` (new `pub mod`
+//!    line) and `commands.rs` (import, enum variant, dispatch arm) via
+//!    targeted text insertion — never a full rewrite, so hand-written
+//!    structure survives. If `commands.rs`'s expected shape (one
+//!    `<Service>Commands` enum, the dispatch match) isn't found, that one
+//!    file is left for manual wiring instead of risking corruption.
+//!
+//! `tests.rs` is never touched — each new operation's test stays a manual
+//! step. An operation whose file already exists is left untouched entirely
+//! (regenerate by deleting the file first).
 //!
 //! Usage: cargo run --manifest-path tools/generate-ops/Cargo.toml
 
@@ -16,15 +28,15 @@ mod codegen;
 mod model;
 mod services;
 
-use codegen::{generate_mod, generate_operation, generate_tests};
+use codegen::{generate_operation, insert_commands_entries, insert_mod_entries};
 use model::SmithyModel;
-use services::{is_existing_op, is_skip_service, sdk_crate, service_dir};
+use services::{crate_dir, is_skip_service, sdk_crate, service_dir, service_id};
 
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let project_root = manifest_dir.parent().unwrap().parent().unwrap();
     let csv_path = manifest_dir.join("aws-cli-operations.csv");
-    let src_dir = project_root.join("packages/aws-cli/src");
+    let packages_dir = project_root.join("packages");
     let models_dir = project_root.join("target/aws-models");
 
     fs::create_dir_all(&models_dir).ok();
@@ -70,37 +82,56 @@ fn main() {
         // Download and parse Smithy model
         let model = download_and_parse_model(service, &models_dir);
 
-        let dir = src_dir.join(service_dir(service));
+        let crate_src_dir = packages_dir
+            .join(format!("aws-cli-{}", crate_dir(service)))
+            .join("src");
+        if !crate_src_dir.exists() {
+            eprintln!("  SKIP {service} (no crate at {crate_src_dir:?})");
+            skipped += operations.len() as u32;
+            continue;
+        }
+        let dir = crate_src_dir.join(service_dir(service));
         fs::create_dir_all(&dir).ok();
 
         let mut new_ops: Vec<String> = Vec::new();
 
         for op in operations {
-            if is_existing_op(service, op) {
+            let file = dir.join(format!("{}.rs", to_snake(op)));
+            if file.exists() {
                 continue;
             }
 
-            let file = dir.join(format!("{}.rs", to_snake(op)));
-            // if file.exists() {
-            //     new_ops.push(op.clone());
-            //     continue;
-            // }
-
             let code = generate_operation(&sdk, service, op, model.as_ref());
             fs::write(&file, code).unwrap();
-            new_ops.push(op.clone());
             generated += 1;
+            new_ops.push(op.clone());
+            println!("  wrote {}", file.display());
         }
 
-        // Generate tests.rs
-        if !new_ops.is_empty() {
-            let tests = generate_tests(service, &new_ops, model.as_ref());
-            fs::write(dir.join("tests.rs"), tests).unwrap();
+        if new_ops.is_empty() {
+            continue;
         }
 
-        // Generate mod.rs
-        let mod_content = generate_mod(operations, !new_ops.is_empty());
-        fs::write(dir.join("mod.rs"), mod_content).unwrap();
+        let mod_path = dir.join("mod.rs");
+        if let Ok(mod_rs) = fs::read_to_string(&mod_path) {
+            fs::write(&mod_path, insert_mod_entries(&mod_rs, &new_ops)).unwrap();
+            println!("  updated {}", mod_path.display());
+        }
+
+        let commands_path = crate_src_dir.join("commands.rs");
+        if let Ok(commands_rs) = fs::read_to_string(&commands_path) {
+            match insert_commands_entries(&commands_rs, service, &sdk, &service_id(service), &new_ops) {
+                Some(updated) => {
+                    fs::write(&commands_path, updated).unwrap();
+                    println!("  updated {}", commands_path.display());
+                }
+                None => {
+                    eprintln!(
+                        "  WARN: couldn't auto-wire {commands_path:?} (unexpected structure) — wire {new_ops:?} manually"
+                    );
+                }
+            }
+        }
     }
 
     println!("Generated: {generated} new operation files");

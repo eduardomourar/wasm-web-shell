@@ -1,3 +1,4 @@
+use crate::route53::get_hosted_zone::{GetHostedZone, get_hosted_zone};
 use crate::route53::list_hosted_zones::{ListHostedZones, list_hosted_zones};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum Route53Commands {
     ListHostedZones(ListHostedZones),
+    GetHostedZone(GetHostedZone),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_route53::Client,
                         cfg,
                         list_hosted_zones
+                    ),
+                    Route53Commands::GetHostedZone(cfg) => run_json_command!(
+                        "route53",
+                        base_opts,
+                        aws_sdk_route53::Client,
+                        cfg,
+                        get_hosted_zone
                     ),
                 },
             };

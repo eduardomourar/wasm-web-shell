@@ -1,4 +1,7 @@
 use crate::configservice::describe_config_rules::{DescribeConfigRules, describe_config_rules};
+use crate::configservice::describe_configuration_recorders::{
+    DescribeConfigurationRecorders, describe_configuration_recorders,
+};
 use anyhow::{Error, Result};
 use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
@@ -6,6 +9,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Subcommand)]
 enum ConfigserviceCommands {
     DescribeConfigRules(DescribeConfigRules),
+    DescribeConfigurationRecorders(DescribeConfigurationRecorders),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -52,6 +56,15 @@ pub(crate) async fn run() -> Result<(), Error> {
                         cfg,
                         describe_config_rules
                     ),
+                    ConfigserviceCommands::DescribeConfigurationRecorders(cfg) => {
+                        run_json_command!(
+                            "config",
+                            base_opts,
+                            aws_sdk_config::Client,
+                            cfg,
+                            describe_configuration_recorders
+                        )
+                    }
                 },
             };
         }

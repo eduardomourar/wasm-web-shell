@@ -101,6 +101,55 @@ mod get_object {
     }
 }
 
+mod head_object {
+    use super::*;
+    use crate::s3api::head_object::{HeadObject, head_object};
+
+    #[test]
+    fn args_default() {
+        let args = HeadObject {
+            bucket: "test-bucket".to_string(),
+            key: "test-file.txt".to_string(),
+            checksum_mode: None,
+            expected_bucket_owner: None,
+            if_match: None,
+            if_none_match: None,
+            part_number: None,
+            range: None,
+            request_payer: None,
+            response_cache_control: None,
+        };
+        assert_eq!(args.bucket, "test-bucket");
+        assert_eq!(args.key, "test-file.txt");
+    }
+
+    #[async_test]
+    async fn head_success() {
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event(200, ""))
+            .build()
+            .await;
+        let client = aws_sdk_s3::Client::new(&config);
+        let result = head_object(
+            &client,
+            HeadObject {
+                bucket: "test-bucket".to_string(),
+                key: "test-file.txt".to_string(),
+                checksum_mode: None,
+                expected_bucket_owner: None,
+                if_match: None,
+                if_none_match: None,
+                part_number: None,
+                range: None,
+                request_payer: None,
+                response_cache_control: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+    }
+}
+
 mod list_buckets {
     use super::*;
     use crate::s3api::list_buckets::{ListBuckets, list_buckets};

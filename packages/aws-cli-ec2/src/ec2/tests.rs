@@ -197,3 +197,107 @@ mod describe_vpcs {
         assert_eq!(val["vpcs"].as_array().unwrap().len(), 0);
     }
 }
+
+mod describe_images {
+    use super::*;
+    use crate::ec2::describe_images::{DescribeImages, describe_images};
+
+    #[test]
+    fn args_default() {
+        let args = DescribeImages {
+            dry_run: None,
+            executable_users: None,
+            image_ids: None,
+            include_deprecated: None,
+            include_disabled: None,
+            max_results: None,
+            next_token: None,
+            owners: None,
+        };
+        assert!(args.image_ids.is_none());
+        assert!(args.owners.is_none());
+    }
+
+    #[async_test]
+    async fn list_empty() {
+        let xml_resp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+    <requestId>8f7724cf-496f-496e-8fe3-example</requestId>
+    <imagesSet></imagesSet>
+</DescribeImagesResponse>"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                xml_resp,
+                SmithyProtocol::Ec2Query,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_ec2::Client::new(&config);
+        let result = describe_images(
+            &client,
+            DescribeImages {
+                dry_run: None,
+                executable_users: None,
+                image_ids: None,
+                include_deprecated: None,
+                include_disabled: None,
+                max_results: None,
+                next_token: None,
+                owners: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert_eq!(val["images"].as_array().unwrap().len(), 0);
+    }
+}
+
+mod describe_key_pairs {
+    use super::*;
+    use crate::ec2::describe_key_pairs::{DescribeKeyPairs, describe_key_pairs};
+
+    #[test]
+    fn args_default() {
+        let args = DescribeKeyPairs {
+            dry_run: None,
+            include_public_key: None,
+            key_names: None,
+            key_pair_ids: None,
+        };
+        assert!(args.key_names.is_none());
+        assert!(args.key_pair_ids.is_none());
+    }
+
+    #[async_test]
+    async fn list_empty() {
+        let xml_resp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DescribeKeyPairsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+    <requestId>8f7724cf-496f-496e-8fe3-example</requestId>
+    <keySet></keySet>
+</DescribeKeyPairsResponse>"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                xml_resp,
+                SmithyProtocol::Ec2Query,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_ec2::Client::new(&config);
+        let result = describe_key_pairs(
+            &client,
+            DescribeKeyPairs {
+                dry_run: None,
+                include_public_key: None,
+                key_names: None,
+                key_pair_ids: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert_eq!(val["keyPairs"].as_array().unwrap().len(), 0);
+    }
+}
