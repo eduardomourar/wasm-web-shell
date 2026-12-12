@@ -28,12 +28,12 @@ help:
 	@echo "  make build-extension    - Build the Chrome extension with embedded web shell"
 
 # Build components for wasip2 (default target). One component per AWS
-# service (packages/aws-cli-<service>) plus providers-adapter; aws-cli-common
+# service (packages/aws-cli-<service>) plus providers-adapter; common-aws-cli
 # is a plain shared lib, not a component, so it's excluded here.
 build-components:
 	@echo "Building all service components for wasip2..."
 	@${OPTIMIZATION_FLAGS} cargo component build --workspace --target wasm32-wasip2 \
-		--exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common \
+		--exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli \
 		--profile "$(CARGO_PROFILE)"
 
 # Run unit tests on native target

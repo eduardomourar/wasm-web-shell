@@ -7,7 +7,106 @@ on:
     branches: [main]
 
 jobs:
+  # Splits the aws-cli-<service> packages (one per AWS service, each with its own
+  # aws-sdk-<service> dependency tree) into N shards so `build` and `unit-tests`
+  # below can compile+cache them in parallel instead of one job eating the full
+  # ~44-crate dependency tree sequentially (that's what made both jobs take 40-50+
+  # minutes and, for unit-tests, exhaust the runner's resources entirely).
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: shards
+        run: |
+          mapfile -t pkgs < <(for d in packages/aws-cli-*/; do basename "$d"; done | sort)
+          n=8
+          declare -a buckets
+          for ((i = 0; i < n; i++)); do buckets[i]=""; done
+          for i in "${!pkgs[@]}"; do
+            idx=$((i % n))
+            buckets[idx]="${buckets[idx]}${pkgs[i]} "
+          done
+          shards_json=$(
+            for i in "${!buckets[@]}"; do
+              jq -n --arg shard "$i" --arg pkgs "${buckets[$i]% }" '{shard: ($shard|tonumber), packages: $pkgs}'
+            done | jq -sc .
+          )
+          echo "shards=$shards_json" >> "$GITHUB_OUTPUT"
+
+  # common-aws-cli (the shared lib every aws-cli-<service> crate depends on) and
+  # providers-adapter (the one component every aws-cli-<service> component imports)
+  # are the foundation every shard below builds on - build/test them together, first,
+  # rather than hiding providers-adapter inside one particular shard.
+  build-foundation:
+    needs: plan
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: "${{ github.workspace }}/target"
+    permissions:
+      checks: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache cargo
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${CARGO_TARGET_DIR}/
+          key: ${{ runner.os }}-cargo-foundation-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-foundation-
+            ${{ runner.os }}-cargo-build-
+      - name: Cache cargo run bin
+        uses: actions/cache@v6
+        with:
+          path: |
+            .bin/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml') }}
+
+      - name: Install cargo binstall
+        uses: cargo-bins/cargo-binstall@v1.28.0
+      - name: Install cargo-run-bin
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo binstall cargo-run-bin -y --locked
+          cargo bin --install
+
+      - name: Test common-aws-cli
+        run: cargo test -p common-aws-cli --lib
+
+      - name: Build providers-adapter
+        run: cargo component build --target wasm32-wasip2 -p providers-adapter
+
+      - name: Upload providers-adapter wasm component
+        # Named to land in the same `wasm-components-shard-*` pattern `assemble`
+        # already downloads below, instead of needing a second download step.
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-components-shard-foundation
+          path: target/wasm32-wasip2/debug/providers_adapter.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  # One shard per matrix leg: builds only its slice of aws-cli-<service> packages.
+  # Each shard gets its own cache so shards run truly independently instead of
+  # fighting over one cache entry.
   build:
+    name: build (shard ${{ matrix.shard.shard }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: "${{ github.workspace }}/target"
@@ -19,8 +118,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Increase swap space
-        # A cold cache forces a full rebuild of ~28 aws-sdk-* crates with thin LTO,
-        # which can exceed the runner's RAM and get the runner itself killed (exit 143).
+        # A cold cache forces a full rebuild of this shard's aws-sdk-* crates with thin
+        # LTO, which can exceed the runner's RAM and get the runner itself killed.
         run: |
           sudo swapoff -a
           sudo fallocate -l 8G /swapfile
@@ -38,8 +137,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ${CARGO_TARGET_DIR}/
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-build-shard-${{ matrix.shard.shard }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            ${{ runner.os }}-cargo-build-shard-${{ matrix.shard.shard }}-
+            ${{ runner.os }}-cargo-build-${{ hashFiles('Cargo.lock') }}
             ${{ runner.os }}-cargo-build-
       - name: Cache cargo run bin
         uses: actions/cache@v6
@@ -55,12 +156,75 @@ jobs:
         run: |
           cargo binstall cargo-run-bin -y --locked
           cargo bin --install
-      - name: Build
+      - name: Build shard
         run: |
-          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 --workspace --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
-          cargo build -p wasi-engine
+          args=()
+          for p in ${{ matrix.shard.packages }}; do
+            args+=(-p "$p")
+          done
+          CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 "${args[@]}"
+      - name: Collect this shard's wasm components
+        run: |
+          mkdir -p shard-output
+          for p in ${{ matrix.shard.packages }}; do
+            cp "target/wasm32-wasip2/debug/$(echo "$p" | tr '-' '_').wasm" shard-output/
+          done
+      - name: Upload this shard's wasm components
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-components-shard-${{ matrix.shard.shard }}
+          path: shard-output/*.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  # Gathers every shard's wasm components into one target dir and builds wasi-engine,
+  # whose build script composes+transpiles all of them (plus coreutils - see its own
+  # build.rs comment) into the artifacts `lint` and `integration-tests` consume below.
+  assemble:
+    needs: [plan, build-foundation, build]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: "${{ github.workspace }}/target"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Increase swap space
+        run: |
+          sudo swapoff -a
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${CARGO_TARGET_DIR}/
+          # Deliberately the pre-sharding cache key: wasi-engine's build.rs expects a
+          # historical target/wasm32-wasip2/release/coreutils.wasm that no shard builds
+          # (coreutils isn't a workspace crate - see build.rs), so this keeps inheriting
+          # it (and warms wasi-engine's own, unrelated-to-aws-sdk dependency tree).
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-
+
+      - name: Download every shard's wasm components
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wasm-components-shard-*
+          path: target/wasm32-wasip2/debug
+          merge-multiple: true
+
+      - name: Build wasi-engine
+        run: cargo build -p wasi-engine
+
       - name: Upload build outputs
-        # Lets the jobs that depend on `build` run the CLI without rebuilding it.
+        # Lets the jobs that depend on `assemble` run the CLI without rebuilding it.
         # Each AWS service is its own composed component, so ship the whole directory.
         uses: actions/upload-artifact@v7
         with:
@@ -72,9 +236,7 @@ jobs:
           retention-days: 1
 
       - name: Upload wasm components
-        # The wasi-engine build script composes/transpiles all of these (one per
-        # AWS service, plus providers-adapter and coreutils), so `lint` needs
-        # them all to compile it.
+        # `lint` needs them all to compile wasi-engine itself.
         uses: actions/upload-artifact@v7
         with:
           name: wasm-components
@@ -82,10 +244,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Starts as soon as `build` succeeds and shares its cargo cache, so the workspace
+  # Starts as soon as `assemble` succeeds and shares its cargo cache, so the workspace
   # dependencies are already compiled. Runs in parallel with `integration-tests`.
   lint:
-    needs: build
+    needs: assemble
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: "${{ github.workspace }}/target"
@@ -131,12 +293,12 @@ jobs:
           args: --all-targets --all-features --no-deps
           use-cross: false
 
-  # Starts as soon as `build` succeeds and runs the composed components it produced against
-  # the AWS emulator. integration-tests-aws-cli has no dependencies and shells out to the
-  # wasi-engine binary, so this job never compiles any aws-cli-* crate or its aws-sdk-*
-  # dependency tree.
+  # Starts as soon as `assemble` succeeds and runs the composed components it produced
+  # against the AWS emulator. integration-tests-aws-cli has no dependencies and shells out
+  # to the wasi-engine binary, so this job never compiles any aws-cli-* crate or its
+  # aws-sdk-* dependency tree.
   integration-tests:
-    needs: build
+    needs: assemble
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: "${{ github.workspace }}/target"
@@ -163,12 +325,19 @@ jobs:
           export RUST_LOG="trace,cranelift_codegen=off,cranelift_wasm=off,wasmtime_cranelift=off"
           cargo test -p integration-tests-aws-cli
 
-  # Starts as soon as `build` succeeds, in parallel with `lint` and `integration-tests`.
-  # Each aws-cli-* crate's unit tests use tokio's real (non-wasm) runtime via #[tokio::test],
-  # so together they compile the full aws-sdk-* dependency tree for the host target. That
-  # compile is kept in its own cache so that `build` stays short.
+  # One shard per matrix leg, mirroring `build` above. Each aws-cli-* crate's unit tests
+  # use tokio's real (non-wasm) runtime via #[tokio::test], so together they compile the
+  # full aws-sdk-* dependency tree for the host target - sharded for the same reason as
+  # `build`: a single job compiling all of them at once was slow enough, and heavy enough,
+  # to make the runner itself lose contact with GitHub (resource exhaustion), not just
+  # time out.
   unit-tests:
-    needs: build
+    name: unit-tests (shard ${{ matrix.shard.shard }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: "${{ github.workspace }}/target"
@@ -193,8 +362,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ${CARGO_TARGET_DIR}/
-          key: ${{ runner.os }}-cargo-unit-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-unit-shard-${{ matrix.shard.shard }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            ${{ runner.os }}-cargo-unit-shard-${{ matrix.shard.shard }}-
+            ${{ runner.os }}-cargo-unit-${{ hashFiles('Cargo.lock') }}
             ${{ runner.os }}-cargo-unit-
             ${{ runner.os }}-cargo-build-
       - name: Cache cargo run bin
@@ -215,8 +386,51 @@ jobs:
       - name: Run unit tests
         run: |
           export RUST_TEST_NOCAPTURE=1
-          cargo test --workspace --exclude wasi-engine --exclude integration-tests-aws-cli --lib
-          cargo test -p simple-http-proxy --target wasm32-wasip2
+          args=()
+          for p in ${{ matrix.shard.packages }}; do
+            args+=(-p "$p")
+          done
+          cargo test "${args[@]}" --lib
+
+  # Not part of the aws-cli-* sharding above - a single small crate, kept as its own job
+  # so it doesn't block on (or get bundled into) any particular shard.
+  unit-tests-wasm32:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: "${{ github.workspace }}/target"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache cargo
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${CARGO_TARGET_DIR}/
+          key: ${{ runner.os }}-cargo-unit-wasm32-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-unit-wasm32-
+      - name: Cache cargo run bin
+        uses: actions/cache@v6
+        with:
+          path: |
+            .bin/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml') }}
+
+      - name: Install cargo binstall
+        uses: cargo-bins/cargo-binstall@v1.28.0
+      - name: Install cargo-run-bin
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo binstall cargo-run-bin -y --locked
+          cargo bin --install
+
+      - name: Run unit tests
+        run: cargo test -p simple-http-proxy --target wasm32-wasip2
 
   # Runs in parallel with the `build` job (no `needs:`, so both start
   # together). The transpiled JS bindings under
@@ -294,17 +508,34 @@ jobs:
 
   pr-success:
     needs:
+      - plan
+      - build-foundation
       - build
+      - assemble
       - lint
       - integration-tests
       - unit-tests
+      - unit-tests-wasm32
       - frontend-tests
       - frontend-tests-webkit
     # if pr-success is skipped, GH branch protection will not consider it a failure, we need to check the result of each dependency ourself
     # see: https://brunoscheufler.com/blog/2022-04-09-the-required-github-status-check-that-wasnt
+    # Checking for != 'success' (not just == 'failure') also catches a dependency ending up
+    # 'skipped' or 'cancelled' - e.g. if `plan` itself fails, everything after it is skipped
+    # rather than failed, and that must still fail this check.
     if: always()
     steps:
-      - if: needs.build.result == 'failure' || needs.lint.result == 'failure' || needs.integration-tests.result == 'failure' || needs.unit-tests.result == 'failure' || needs.frontend-tests.result == 'failure' || needs.frontend-tests-webkit.result == 'failure'
+      - if: |
+          needs.plan.result != 'success' ||
+          needs.build-foundation.result != 'success' ||
+          needs.build.result != 'success' ||
+          needs.assemble.result != 'success' ||
+          needs.lint.result != 'success' ||
+          needs.integration-tests.result != 'success' ||
+          needs.unit-tests.result != 'success' ||
+          needs.unit-tests-wasm32.result != 'success' ||
+          needs.frontend-tests.result != 'success' ||
+          needs.frontend-tests-webkit.result != 'success'
         run: echo "a required job failed, setting the failure() bit" && exit 1
       - if: success()
         run: echo "all dependencies succeeded"

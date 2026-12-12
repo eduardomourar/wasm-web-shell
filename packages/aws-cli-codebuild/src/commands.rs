@@ -3,8 +3,8 @@ use crate::codebuild::{
     list_projects::{ListProjects, list_projects},
 };
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum CodebuildCommands {
@@ -46,7 +46,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Codebuild { command } => match command {
                     CodebuildCommands::ListProjects(cfg) => run_json_command!(

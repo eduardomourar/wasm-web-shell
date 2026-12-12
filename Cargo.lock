@@ -159,7 +159,6 @@ name = "aws-cli-acm"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-acm",
@@ -170,6 +169,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -184,7 +184,6 @@ name = "aws-cli-apigateway"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-apigateway",
@@ -195,6 +194,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -209,7 +209,6 @@ name = "aws-cli-apigatewayv2"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-apigatewayv2",
@@ -220,6 +219,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -234,7 +234,6 @@ name = "aws-cli-appconfig"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-appconfig",
@@ -245,6 +244,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -259,7 +259,6 @@ name = "aws-cli-application-autoscaling"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-applicationautoscaling",
@@ -270,6 +269,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -284,7 +284,6 @@ name = "aws-cli-athena"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-athena",
@@ -295,6 +294,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -309,7 +309,6 @@ name = "aws-cli-cloudformation"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudformation",
@@ -320,6 +319,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -334,7 +334,6 @@ name = "aws-cli-cloudfront"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudfront",
@@ -345,6 +344,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -359,7 +359,6 @@ name = "aws-cli-cloudtrail"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudtrail",
@@ -370,6 +369,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -384,7 +384,6 @@ name = "aws-cli-cloudwatch"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudwatch",
@@ -395,6 +394,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -409,7 +409,6 @@ name = "aws-cli-codebuild"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-codebuild",
@@ -420,6 +419,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -434,7 +434,6 @@ name = "aws-cli-cognito-idp"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cognitoidentityprovider",
@@ -445,6 +444,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -455,32 +455,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-cli-common"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "aws-config",
- "aws-credential-types",
- "aws-smithy-async",
- "aws-smithy-http-client",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "aws-smithy-wasm",
- "clap",
- "http 1.5.0",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "aws-cli-configservice"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-config",
@@ -491,6 +469,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -505,7 +484,6 @@ name = "aws-cli-dsql"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-dsql",
@@ -516,6 +494,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -530,7 +509,6 @@ name = "aws-cli-dynamodb"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-dynamodb",
@@ -541,6 +519,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -555,7 +534,6 @@ name = "aws-cli-ec2"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ec2",
@@ -566,6 +544,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -580,7 +559,6 @@ name = "aws-cli-ecr"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ecr",
@@ -591,6 +569,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -605,7 +584,6 @@ name = "aws-cli-ecs"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ecs",
@@ -616,6 +594,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -630,7 +609,6 @@ name = "aws-cli-efs"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-efs",
@@ -641,6 +619,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -655,7 +634,6 @@ name = "aws-cli-eks"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-eks",
@@ -666,6 +644,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -680,7 +659,6 @@ name = "aws-cli-elasticache"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-elasticache",
@@ -691,6 +669,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -705,7 +684,6 @@ name = "aws-cli-elbv2"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-elasticloadbalancingv2",
@@ -716,6 +694,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -730,7 +709,6 @@ name = "aws-cli-events"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-eventbridge",
@@ -741,6 +719,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -755,7 +734,6 @@ name = "aws-cli-glacier"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-glacier",
@@ -766,6 +744,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -780,7 +759,6 @@ name = "aws-cli-iam"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-iam",
@@ -791,6 +769,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -805,7 +784,6 @@ name = "aws-cli-kinesis"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-kinesis",
@@ -816,6 +794,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -830,7 +809,6 @@ name = "aws-cli-kms"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-kms",
@@ -841,6 +819,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -855,7 +834,6 @@ name = "aws-cli-lambda"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-lambda",
@@ -866,6 +844,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -880,7 +859,6 @@ name = "aws-cli-logs"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudwatchlogs",
@@ -891,6 +869,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -905,7 +884,6 @@ name = "aws-cli-opensearch"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-opensearch",
@@ -916,6 +894,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -930,7 +909,6 @@ name = "aws-cli-payment-cryptography"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-paymentcryptography",
@@ -941,6 +919,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -955,7 +934,6 @@ name = "aws-cli-rds"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-rds",
@@ -966,6 +944,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -980,7 +959,6 @@ name = "aws-cli-redshift"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-redshift",
@@ -991,6 +969,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1005,7 +984,6 @@ name = "aws-cli-route53"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-route53",
@@ -1016,6 +994,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1030,7 +1009,6 @@ name = "aws-cli-s3"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
@@ -1041,6 +1019,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1055,7 +1034,6 @@ name = "aws-cli-sagemaker"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-sagemaker",
@@ -1066,6 +1044,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1080,7 +1059,6 @@ name = "aws-cli-scheduler"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-scheduler",
@@ -1091,6 +1069,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1105,7 +1084,6 @@ name = "aws-cli-secretsmanager"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-secretsmanager",
@@ -1116,6 +1094,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1130,7 +1109,6 @@ name = "aws-cli-ses"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ses",
@@ -1141,6 +1119,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1155,7 +1134,6 @@ name = "aws-cli-sns"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-sns",
@@ -1166,6 +1144,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1180,7 +1159,6 @@ name = "aws-cli-sqs"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-sqs",
@@ -1191,6 +1169,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1205,7 +1184,6 @@ name = "aws-cli-ssm"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-ssm",
@@ -1216,6 +1194,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1230,7 +1209,6 @@ name = "aws-cli-stepfunctions"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-sfn",
@@ -1241,6 +1219,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -1255,7 +1234,6 @@ name = "aws-cli-sts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "aws-cli-common",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-sts",
@@ -1266,6 +1244,7 @@ dependencies = [
  "aws-smithy-types",
  "aws-smithy-wasm",
  "clap",
+ "common-aws-cli",
  "http 1.5.0",
  "serde_json",
  "tokio",
@@ -3008,6 +2987,27 @@ name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
+
+[[package]]
+name = "common-aws-cli"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-credential-types",
+ "aws-smithy-async",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-wasm",
+ "clap",
+ "http 1.5.0",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "const-oid"

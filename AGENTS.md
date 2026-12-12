@@ -23,10 +23,10 @@ This is a WebAssembly-based web shell that runs AWS CLI commands directly in the
 cargo build
 
 # Build only WASM components (excluding wasi-engine)
-cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
+cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run tests for WASM components
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run the wasi-engine locally (native wasmtime execution)
 cd packages/wasi-engine
@@ -63,7 +63,7 @@ npm run build
   component for the service actually invoked (there's no "aws-cli" monolith
   — every service already has its own crate). Each:
   - Compiled to its own WASM component targeting `wasm32-wasip2`
-  - Depends only on its own `aws-sdk-<service>` crate + `aws-cli-common`
+  - Depends only on its own `aws-sdk-<service>` crate + `common-aws-cli`
   - Entry point: `src/lib.rs` implementing `wasi:cli/run`
   - Command structure: `src/commands.rs` using clap for CLI parsing (one
     top-level `Commands` variant for this service, same argv shape as
@@ -78,7 +78,7 @@ npm run build
     `packages/wasi-engine/src/main.rs`'s `SERVICES`, and
     `www/aws-cli/src/index-browser.ts`'s `loadComponentModule` switch
 
-- **`packages/aws-cli-common/`**: Plain (non-component) Rust lib shared by
+- **`packages/common-aws-cli/`**: Plain (non-component) Rust lib shared by
   every per-service crate — `BaseOpts`, logger init, and a `build_config`
   helper. Not dynamically linked: statically compiled into each component,
   since the duplication is tiny next to the AWS SDK code each one links in.
@@ -137,10 +137,10 @@ there's no shared monolith to add into.
 1. Create `packages/aws-cli-<service>/`, mirroring an existing crate (e.g.
    `aws-cli-sts` for a single-client service, `aws-cli-s3` if two top-level
    commands share one SDK client): `Cargo.toml` (own `aws-sdk-<service>` +
-   `aws-cli-common` deps, `[package.metadata.component]`), `wit/world.wit`
+   `common-aws-cli` deps, `[package.metadata.component]`), `wit/world.wit`
    (imports `component:providers-adapter/providers`), `src/lib.rs`,
    `src/config.rs` (copy verbatim — it's generic), `src/test_utils.rs`
-   (`pub use aws_cli_common::test_utils::*;`), `src/commands.rs`.
+   (`pub use common_aws_cli::test_utils::*;`), `src/commands.rs`.
 2. Add the service's operations via `tools/generate-ops` (see below) rather
    than hand-writing the SDK-calling logic — add rows to its CSV and run it
    once the crate skeleton above exists; it writes each operation's
@@ -186,7 +186,7 @@ error-prone than guessing field names/types by hand.
      the expected one-enum-plus-dispatch-match shape
    - **never** touches `tests.rs` — write each new operation's test by hand,
      mirroring the existing tests in that file (same `SmithyProtocol`
-     variant, same `aws-cli-common::test_utils` HTTP-replay-mock pattern)
+     variant, same `common-aws-cli::test_utils` HTTP-replay-mock pattern)
    - is safe to re-run: any operation whose file already exists is left
      completely untouched, including its `mod.rs`/`commands.rs` wiring
 4. Run `cargo fmt -p aws-cli-<service>`, then `cargo check`/`cargo test`/
@@ -205,11 +205,11 @@ Tests use `#[wstd::test]` attribute (not standard `#[tokio::test]`) for WASI com
 
 ```bash
 # Run all component tests
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run with verbose logging
 RUST_LOG=trace RUST_BACKTRACE=1 WASMTIME_BACKTRACE_DETAILS=1 \
-  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude aws-cli-common
+  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run a specific test
 cargo component test -p aws-cli-sts -- default_config

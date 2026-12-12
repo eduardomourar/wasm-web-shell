@@ -3,8 +3,8 @@ use crate::athena::get_work_group::{GetWorkGroup, get_work_group};
 use crate::athena::list_query_executions::{ListQueryExecutions, list_query_executions};
 use crate::athena::list_work_groups::{ListWorkGroups, list_work_groups};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum AthenaCommands {
@@ -48,7 +48,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Athena { command } => match command {
                     AthenaCommands::ListWorkGroups(cfg) => run_json_command!(

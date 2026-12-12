@@ -1,5 +1,5 @@
 [package]
-name = "aws-cli-common"
+name = "common-aws-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
