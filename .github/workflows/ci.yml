@@ -22,13 +22,28 @@ jobs:
       - uses: actions/checkout@v7
       - id: shards
         run: |
-          mapfile -t pkgs < <(for d in packages/aws-cli-*/; do basename "$d"; done | sort)
-          n=8
+          # Round-robin by alphabetical order clustered some of the heaviest aws-sdk-*
+          # crates (ec2, lambda, sagemaker, rds, cloudfront) into the same shards by
+          # coincidence, making those shards the slowest. Spread known-heavy crates
+          # across shards first (one per shard), then round-robin the rest.
+          heavy="aws-cli-ec2 aws-cli-s3 aws-cli-lambda aws-cli-sagemaker aws-cli-rds aws-cli-codebuild aws-cli-dynamodb aws-cli-cloudfront"
+          mapfile -t all_pkgs < <(for d in packages/aws-cli-*/; do basename "$d"; done | sort)
+          heavy_pkgs=()
+          light_pkgs=()
+          for p in "${all_pkgs[@]}"; do
+            if [[ " $heavy " == *" $p "* ]]; then
+              heavy_pkgs+=("$p")
+            else
+              light_pkgs+=("$p")
+            fi
+          done
+          n=12
           declare -a buckets
           for ((i = 0; i < n; i++)); do buckets[i]=""; done
-          for i in "${!pkgs[@]}"; do
-            idx=$((i % n))
-            buckets[idx]="${buckets[idx]}${pkgs[i]} "
+          idx=0
+          for p in "${heavy_pkgs[@]}" "${light_pkgs[@]}"; do
+            buckets[idx]="${buckets[idx]}${p} "
+            idx=$(((idx + 1) % n))
           done
           shards_json=$(
             for i in "${!buckets[@]}"; do
@@ -87,6 +102,15 @@ jobs:
       - name: Build providers-adapter
         run: cargo component build --target wasm32-wasip2 -p providers-adapter
 
+      - name: Warm shared aws-sdk-* dependency cache
+        # aws-cli-sts is the lightest real service crate, but still pulls in the full
+        # shared base every other aws-cli-<service> crate depends on (aws-config,
+        # aws-credential-types, aws-smithy-*, tokio, ...). Building it here, with the
+        # same target/profile/LTO settings the `build` shards use, lets each shard's
+        # cache fall back onto this one (see restore-keys below) instead of every
+        # shard independently recompiling that shared base from a cold cache.
+        run: CARGO_PROFILE_DEV_LTO=thin cargo component build --target wasm32-wasip2 -p aws-cli-sts
+
       - name: Upload providers-adapter wasm component
         # Named to land in the same `wasm-components-shard-*` pattern `assemble`
         # already downloads below, instead of needing a second download step.
@@ -140,8 +164,8 @@ jobs:
           key: ${{ runner.os }}-cargo-build-shard-${{ matrix.shard.shard }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-build-shard-${{ matrix.shard.shard }}-
-            ${{ runner.os }}-cargo-build-${{ hashFiles('Cargo.lock') }}
-            ${{ runner.os }}-cargo-build-
+            ${{ runner.os }}-cargo-foundation-${{ hashFiles('Cargo.lock') }}
+            ${{ runner.os }}-cargo-foundation-
       - name: Cache cargo run bin
         uses: actions/cache@v6
         with:
@@ -298,7 +322,20 @@ jobs:
   # to the wasi-engine binary, so this job never compiles any aws-cli-* crate or its
   # aws-sdk-* dependency tree.
   integration-tests:
+    name: integration-tests (${{ matrix.leg.name }})
     needs: assemble
+    strategy:
+      fail-fast: false
+      matrix:
+        # `emulator_list_commands` is a single #[test] that already fans out across its
+        # own thread pool (up to 8 workers) to call ~60 list/describe commands - on a
+        # shared runner it was competing for CPU with the other 23 tests running in the
+        # same process. Giving it its own runner (and own emulator) removes that
+        # contention instead of trying to split it further (its workload isn't static
+        # per-test, so CI-level sharding can't subdivide it any finer than this).
+        leg:
+          - { name: list-commands, filter: "emulator_list_commands" }
+          - { name: other, filter: "--skip emulator_list_commands" }
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: "${{ github.workspace }}/target"
@@ -323,7 +360,7 @@ jobs:
       - name: Test the composed WASM component against the AWS emulator
         run: |
           export RUST_LOG="trace,cranelift_codegen=off,cranelift_wasm=off,wasmtime_cranelift=off"
-          cargo test -p integration-tests-aws-cli
+          cargo test -p integration-tests-aws-cli -- ${{ matrix.leg.filter }}
 
   # One shard per matrix leg, mirroring `build` above. Each aws-cli-* crate's unit tests
   # use tokio's real (non-wasm) runtime via #[tokio::test], so together they compile the
@@ -367,7 +404,8 @@ jobs:
             ${{ runner.os }}-cargo-unit-shard-${{ matrix.shard.shard }}-
             ${{ runner.os }}-cargo-unit-${{ hashFiles('Cargo.lock') }}
             ${{ runner.os }}-cargo-unit-
-            ${{ runner.os }}-cargo-build-
+            ${{ runner.os }}-cargo-foundation-${{ hashFiles('Cargo.lock') }}
+            ${{ runner.os }}-cargo-foundation-
       - name: Cache cargo run bin
         uses: actions/cache@v6
         with:
