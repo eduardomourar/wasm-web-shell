@@ -54,6 +54,10 @@ fn emulator() -> &'static Emulator {
             ("AWS_DISABLE_HOST_PREFIX_INJECTION".into(), "true".into()),
             ("AWS_EC2_METADATA_DISABLED".into(), "true".into()),
             ("WASI_ENGINE_FORWARD_AWS_ENV".into(), "1".into()),
+            // Some services in LIST_COMMANDS aren't fully supported by the emulator; the SDK's
+            // default of 3 retries with exponential backoff turns each such call into many
+            // seconds of wasted waiting. Fail fast instead - a real failure is still a failure.
+            ("AWS_MAX_ATTEMPTS".into(), "1".into()),
         ];
         Emulator { envs }
     })

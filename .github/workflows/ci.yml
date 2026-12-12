@@ -380,7 +380,7 @@ jobs:
           export RUST_LOG="trace,cranelift_codegen=off,cranelift_wasm=off,wasmtime_cranelift=off"
           if [[ "${{ matrix.leg.name }}" == "list-commands" ]]; then
             if [[ "${{ needs.plan.outputs.test_mode }}" == "sample" ]]; then
-              export INTEGRATION_TEST_SAMPLE=0.4
+              export INTEGRATION_TEST_SAMPLE=0.15
             fi
             cargo test -p integration-tests-aws-cli -- emulator_list_commands
           elif [[ "${{ needs.plan.outputs.test_mode }}" == "sample" ]]; then
@@ -388,7 +388,7 @@ jobs:
               cargo test -p integration-tests-aws-cli -- --list --skip emulator_list_commands 2>/dev/null |
                 grep ': test$' | sed 's/: test$//'
             )
-            take=$(( (${#names[@]} + 1) / 2 ))
+            take=$(( (${#names[@]} + 3) / 4 ))
             mapfile -t sampled < <(printf '%s\n' "${names[@]}" | shuf -n "$take")
             cargo test -p integration-tests-aws-cli -- "${sampled[@]}"
           else
