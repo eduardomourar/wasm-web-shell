@@ -1,11 +1,13 @@
+use crate::lambda::get_function::{GetFunction, get_function};
 use crate::lambda::list_functions::{ListFunctions, list_functions};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum LambdaCommands {
     ListFunctions(ListFunctions),
+    GetFunction(GetFunction),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -42,7 +44,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Lambda { command } => match command {
                     LambdaCommands::ListFunctions(cfg) => run_json_command!(
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_lambda::Client,
                         cfg,
                         list_functions
+                    ),
+                    LambdaCommands::GetFunction(cfg) => run_json_command!(
+                        "lambda",
+                        base_opts,
+                        aws_sdk_lambda::Client,
+                        cfg,
+                        get_function
                     ),
                 },
             };

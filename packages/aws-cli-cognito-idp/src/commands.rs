@@ -1,11 +1,13 @@
+use crate::cognito_idp::describe_user_pool::{DescribeUserPool, describe_user_pool};
 use crate::cognito_idp::list_user_pools::{ListUserPools, list_user_pools};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum CognitoIdpCommands {
     ListUserPools(ListUserPools),
+    DescribeUserPool(DescribeUserPool),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -42,7 +44,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::CognitoIdp { command } => match command {
                     CognitoIdpCommands::ListUserPools(cfg) => run_json_command!(
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_cognitoidentityprovider::Client,
                         cfg,
                         list_user_pools
+                    ),
+                    CognitoIdpCommands::DescribeUserPool(cfg) => run_json_command!(
+                        "cognito-idp",
+                        base_opts,
+                        aws_sdk_cognitoidentityprovider::Client,
+                        cfg,
+                        describe_user_pool
                     ),
                 },
             };

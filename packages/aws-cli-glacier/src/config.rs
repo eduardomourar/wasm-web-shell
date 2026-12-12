@@ -1,7 +1,7 @@
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use aws_config::SdkConfig;
 use aws_credential_types::attributes::AccountId;
+use common_aws_cli::BaseOpts;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::bindings::component::providers_adapter::providers::{
@@ -65,7 +65,7 @@ pub(crate) async fn build_config(
     service_id: Option<String>,
     base_opts: BaseOpts,
 ) -> Result<SdkConfig, Error> {
-    aws_cli_common::build_config(
+    common_aws_cli::build_config(
         service_id,
         base_opts,
         provide_credentials_converted,

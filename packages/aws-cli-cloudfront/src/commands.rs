@@ -1,11 +1,13 @@
+use crate::cloudfront::get_distribution::{GetDistribution, get_distribution};
 use crate::cloudfront::list_distributions::{ListDistributions, list_distributions};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum CloudfrontCommands {
     ListDistributions(ListDistributions),
+    GetDistribution(GetDistribution),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -42,7 +44,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Cloudfront { command } => match command {
                     CloudfrontCommands::ListDistributions(cfg) => run_json_command!(
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_cloudfront::Client,
                         cfg,
                         list_distributions
+                    ),
+                    CloudfrontCommands::GetDistribution(cfg) => run_json_command!(
+                        "cloudfront",
+                        base_opts,
+                        aws_sdk_cloudfront::Client,
+                        cfg,
+                        get_distribution
                     ),
                 },
             };

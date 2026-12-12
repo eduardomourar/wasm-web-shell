@@ -1,5 +1,4 @@
 use crate::model::{FieldType, SmithyModel};
-use crate::services::is_existing_op;
 
 pub fn to_snake(s: &str) -> String {
     s.replace('-', "_")
@@ -15,6 +14,112 @@ pub fn to_pascal(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Insert new `pub mod` declarations into an existing `mod.rs`, keeping the
+/// established alphabetical convention and the trailing
+/// `#[cfg(test)] mod tests;` block intact.
+pub fn insert_mod_entries(existing: &str, new_ops: &[String]) -> String {
+    let has_tests = existing.contains("mod tests;");
+    let mut mods: Vec<String> = existing
+        .lines()
+        .filter(|l| l.starts_with("pub mod "))
+        .map(|l| l.to_string())
+        .collect();
+    for op in new_ops {
+        let line = format!("pub mod {};", to_snake(op));
+        if !mods.contains(&line) {
+            mods.push(line);
+        }
+    }
+    mods.sort();
+    mods.dedup();
+
+    let mut out = mods.join("\n");
+    out.push('\n');
+    if has_tests {
+        out.push_str("\n#[cfg(test)]\nmod tests;\n");
+    }
+    out
+}
+
+/// Insert new operation wiring (imports, enum variants, dispatch arms) into
+/// an existing `commands.rs`. Returns `None` if the expected structure (one
+/// `<Service>Commands` enum, the inner dispatch match, the `use anyhow`
+/// anchor) isn't found exactly as expected, so the caller can fall back to
+/// leaving the file for manual wiring rather than risk corrupting it.
+pub fn insert_commands_entries(
+    existing: &str,
+    service: &str,
+    sdk: &str,
+    service_id: &str,
+    new_ops: &[String],
+) -> Option<String> {
+    let pascal_service = to_pascal(service);
+    let enum_name = format!("{pascal_service}Commands");
+    let enum_decl = format!("enum {enum_name} {{");
+
+    if existing.matches(&enum_decl).count() != 1 {
+        return None;
+    }
+
+    let import_anchor = "use anyhow::{Error, Result};";
+    if !existing.contains(import_anchor) {
+        return None;
+    }
+
+    let arm_anchor = "\n                },\n            };\n";
+    if existing.matches(arm_anchor).count() != 1 {
+        return None;
+    }
+
+    let service_mod = crate::services::service_dir(service);
+    let mut out = existing.to_string();
+
+    // 1. Imports — right before `use anyhow::{Error, Result};`. Skip any op
+    // whose struct name already appears wired into this enum, so re-running
+    // after a partial/retried generation never duplicates entries.
+    let mut import_lines = String::new();
+    let mut pending: Vec<&String> = Vec::new();
+    for op in new_ops {
+        let struct_name = to_pascal(op);
+        let variant_line = format!("    {struct_name}({struct_name}),\n");
+        if out.contains(&variant_line) {
+            continue;
+        }
+        pending.push(op);
+        let fn_name = to_snake(op);
+        import_lines
+            .push_str(&format!("use crate::{service_mod}::{fn_name}::{{{struct_name}, {fn_name}}};\n"));
+    }
+    if pending.is_empty() {
+        return Some(out);
+    }
+    out = out.replacen(import_anchor, &format!("{import_lines}{import_anchor}"), 1);
+
+    // 2. Enum variants — right before the enum's closing brace.
+    let enum_start = out.find(&enum_decl)? + enum_decl.len();
+    let enum_close = enum_start + out[enum_start..].find("\n}")? + 1;
+    let mut variant_lines = String::new();
+    for op in &pending {
+        let struct_name = to_pascal(op);
+        variant_lines.push_str(&format!("    {struct_name}({struct_name}),\n"));
+    }
+    out.insert_str(enum_close, &variant_lines);
+
+    // 3. Dispatch arms — right before the inner match's closing `},`.
+    let arm_pos = out.find(arm_anchor)?;
+    let mut arm_lines = String::new();
+    for op in &pending {
+        let fn_name = to_snake(op);
+        let struct_name = to_pascal(op);
+        arm_lines.push_str(&format!(
+            "                    {enum_name}::{struct_name}(cfg) => run_json_command!(\n                        \"{service_id}\",\n                        base_opts,\n                        {sdk}::Client,\n                        cfg,\n                        {fn_name}\n                    ),\n"
+        ));
+    }
+    out.insert_str(arm_pos + 1, &arm_lines);
+
+    Some(out)
 }
 
 /// Generate a single operation file.
@@ -82,10 +187,16 @@ pub fn generate_operation(
                 (FieldType::Integer | FieldType::Long, false) => format!(
                     "if let Some(val) = args.{rn} {{\nreq = req.{rn}(val);\n    }}\n"
                 ),
-                (FieldType::List(inner), _) if **inner == FieldType::Enum => format!(
+                (FieldType::List(inner), true) if **inner == FieldType::Enum => format!(
+                    "req = req.set_{rn}(Some(args.{rn}.into_iter().map(|s| s.as_str().into()).collect()));\n"
+                ),
+                (FieldType::List(inner), false) if **inner == FieldType::Enum => format!(
                     "if let Some(val) = args.{rn} {{\nreq = req.set_{rn}(Some(val.into_iter().map(|s| s.as_str().into()).collect()));\n    }}\n"
                 ),
-                (FieldType::List(_), _) => format!(
+                (FieldType::List(_), true) => format!(
+                    "req = req.set_{rn}(Some(args.{rn}));\n"
+                ),
+                (FieldType::List(_), false) => format!(
                     "if let Some(val) = args.{rn} {{\nreq = req.set_{rn}(Some(val));\n    }}\n"
                 ),
                 (FieldType::Enum, true) => format!(
@@ -246,85 +357,6 @@ fn generate_nested_field(
     format!("\"{json_key}\": format!(\"{{:?}}\", resp.{rn}()),")
 }
 
-/// Generate mod.rs for a service.
-pub fn generate_mod(operations: &[String], has_tests: bool) -> String {
-    let mut lines: Vec<String> = operations
-        .iter()
-        .map(|op| format!("pub mod {};", to_snake(op)))
-        .collect();
-    lines.sort();
-    lines.dedup();
-    if has_tests {
-        lines.push("\n#[cfg(test)]\nmod tests;".to_string());
-    }
-    lines.join("\n") + "\n"
-}
-
-/// Generate tests.rs for a service.
-pub fn generate_tests(service: &str, operations: &[String], model: Option<&SmithyModel>) -> String {
-    let mut imports = String::new();
-    let mut test_fns = String::new();
-
-    for op in operations {
-        if is_existing_op(service, op) {
-            continue;
-        }
-        let fn_name = to_snake(op);
-        let struct_name = to_pascal(op);
-
-        imports.push_str(&format!("use super::{fn_name}::{struct_name};\n"));
-
-        let input_fields = model.map(|m| m.input_fields(op)).unwrap_or_default();
-
-        // Only include fields that are usable as CLI args
-        let usable: Vec<_> = input_fields
-            .iter()
-            .filter(|f| match &f.shape_type {
-                FieldType::NestedObject | FieldType::DeepNested | FieldType::Timestamp => false,
-                FieldType::List(inner) => !matches!(
-                    **inner,
-                    FieldType::NestedObject | FieldType::DeepNested | FieldType::Timestamp
-                ),
-                _ => true,
-            })
-            .collect();
-
-        let field_inits = if usable.is_empty() {
-            "max_results: None".to_string()
-        } else {
-            usable
-                .iter()
-                .map(|f| {
-                    if f.required {
-                        match &f.shape_type {
-                            FieldType::Integer | FieldType::Long => {
-                                format!("{}: 1", f.rust_name)
-                            }
-                            FieldType::Boolean => format!("{}: true", f.rust_name),
-                            _ => format!("{}: \"test\".to_string()", f.rust_name),
-                        }
-                    } else {
-                        format!("{}: None", f.rust_name)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        test_fns.push_str(&format!(
-            r###"#[test]
-fn test_{fn_name}_args() {{
-  let args = {struct_name} {{ {field_inits} }};
-  let _ = format!("{{:?}}", args);
-}}
-
-"###
-        ));
-    }
-
-    format!("{imports}\n{test_fns}\n")
-}
-
 fn to_camel_case(s: &str) -> String {
     // If the whole string is uppercase (acronym like "ID", "ARN"), lowercase it entirely
     if s.chars().all(|c| c.is_uppercase() || !c.is_alphabetic()) {
@@ -352,17 +384,25 @@ fn to_camel_case(s: &str) -> String {
         // Boundary: uppercase followed by uppercase then lowercase (end of acronym)
         // e.g. in "DNSName", at 'N' (index 2): chars[1]='N' upper, chars[2]='S' upper — no split
         //      at 'N' (index 3): chars[2]='S' upper, chars[3]='N' upper, chars[4]='a' lower → split before index 3
+        // A trailing lowercase "s" is a plural suffix on the acronym itself
+        // ("VPCs" -> "vpcs", not "vpCs"), not the start of a new word.
         else if i >= 2
             && prev_upper
             && curr_upper
             && i + 1 < chars.len()
             && chars[i + 1].is_lowercase()
+            && !(i + 2 == chars.len() && chars[i + 1] == 's')
         {
             words.push(chars[start..i].iter().collect());
             start = i;
         }
         // Boundary: last char in all-upper sequence at end of string
-        else if prev_upper && curr_lower && i - start > 1 {
+        // (same trailing-plural-"s" exception as above).
+        else if prev_upper
+            && curr_lower
+            && i - start > 1
+            && !(i + 1 == chars.len() && chars[i] == 's')
+        {
             words.push(chars[start..i - 1].iter().collect());
             start = i - 1;
         }

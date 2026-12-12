@@ -1,11 +1,13 @@
+use crate::dynamodb::describe_table::{DescribeTable, describe_table};
 use crate::dynamodb::list_tables::{ListTables, list_tables};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum DynamodbCommands {
     ListTables(ListTables),
+    DescribeTable(DescribeTable),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -42,7 +44,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Dynamodb { command } => match command {
                     DynamodbCommands::ListTables(cfg) => run_json_command!(
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_dynamodb::Client,
                         cfg,
                         list_tables
+                    ),
+                    DynamodbCommands::DescribeTable(cfg) => run_json_command!(
+                        "dynamodb",
+                        base_opts,
+                        aws_sdk_dynamodb::Client,
+                        cfg,
+                        describe_table
                     ),
                 },
             };

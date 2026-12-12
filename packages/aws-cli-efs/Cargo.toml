@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
-aws-cli-common = { path = "../aws-cli-common" }
+common-aws-cli = { path = "../common-aws-cli" }
 aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 aws-config = { version = "1", default-features = false, features = [
     "behavior-version-latest",
@@ -22,7 +22,7 @@ wit-bindgen-rt = { version = "0.44", features = ["async", "bitflags"] }
 wstd = "0.6"
 
 [dev-dependencies]
-aws-cli-common = { path = "../aws-cli-common", features = ["test-utils"] }
+common-aws-cli = { path = "../common-aws-cli", features = ["test-utils"] }
 aws-smithy-async = { version = "1", default-features = false, features = [
     "rt-tokio",
 ] }

@@ -3,8 +3,8 @@ use crate::sts::{
     get_caller_identity::{GetCallerIdentity, get_caller_identity},
 };
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum StsCommands {
@@ -46,7 +46,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Sts { command } => match command {
                     StsCommands::DecodeAuthorizationMessage(cfg) => run_json_command!(

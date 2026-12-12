@@ -144,3 +144,44 @@ mod list_public_parameters {
         assert!(result_str.contains("ami-12345678") || result_str.contains("ami-87654321"));
     }
 }
+
+mod get_parameter {
+    use super::*;
+    use crate::ssm::get_parameter::{GetParameter, get_parameter};
+
+    #[test]
+    fn args_default() {
+        let args = GetParameter {
+            name: "/my/param".to_string(),
+            with_decryption: None,
+        };
+        assert_eq!(args.name, "/my/param");
+    }
+
+    #[async_test]
+    async fn get_success() {
+        let json_resp = r#"{"Parameter":{"Name":"/my/param","Value":"my-value","Type":"String"}}"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                json_resp,
+                SmithyProtocol::AwsJson1_0,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_ssm::Client::new(&config);
+        let result = get_parameter(
+            &client,
+            GetParameter {
+                name: "/my/param".to_string(),
+                with_decryption: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        // The SDK's `Parameter.value` field is `#[sensitive]`, so Debug
+        // redacts it — assert on the name instead.
+        assert!(val["parameter"].as_str().unwrap().contains("/my/param"));
+    }
+}

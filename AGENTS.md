@@ -23,10 +23,10 @@ This is a WebAssembly-based web shell that runs AWS CLI commands directly in the
 cargo build
 
 # Build only WASM components (excluding wasi-engine)
-cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component build --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run tests for WASM components
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run the wasi-engine locally (native wasmtime execution)
 cd packages/wasi-engine
@@ -63,7 +63,7 @@ npm run build
   component for the service actually invoked (there's no "aws-cli" monolith
   — every service already has its own crate). Each:
   - Compiled to its own WASM component targeting `wasm32-wasip2`
-  - Depends only on its own `aws-sdk-<service>` crate + `aws-cli-common`
+  - Depends only on its own `aws-sdk-<service>` crate + `common-aws-cli`
   - Entry point: `src/lib.rs` implementing `wasi:cli/run`
   - Command structure: `src/commands.rs` using clap for CLI parsing (one
     top-level `Commands` variant for this service, same argv shape as
@@ -78,7 +78,7 @@ npm run build
     `packages/wasi-engine/src/main.rs`'s `SERVICES`, and
     `www/aws-cli/src/index-browser.ts`'s `loadComponentModule` switch
 
-- **`packages/aws-cli-common/`**: Plain (non-component) Rust lib shared by
+- **`packages/common-aws-cli/`**: Plain (non-component) Rust lib shared by
   every per-service crate — `BaseOpts`, logger init, and a `build_config`
   helper. Not dynamically linked: statically compiled into each component,
   since the duplication is tiny next to the AWS SDK code each one links in.
@@ -137,20 +137,67 @@ there's no shared monolith to add into.
 1. Create `packages/aws-cli-<service>/`, mirroring an existing crate (e.g.
    `aws-cli-sts` for a single-client service, `aws-cli-s3` if two top-level
    commands share one SDK client): `Cargo.toml` (own `aws-sdk-<service>` +
-   `aws-cli-common` deps, `[package.metadata.component]`), `wit/world.wit`
+   `common-aws-cli` deps, `[package.metadata.component]`), `wit/world.wit`
    (imports `component:providers-adapter/providers`), `src/lib.rs`,
    `src/config.rs` (copy verbatim — it's generic), `src/test_utils.rs`
-   (`pub use aws_cli_common::test_utils::*;`), `src/commands.rs`.
-2. Define command structs with clap attributes, add them to the service's
-   subcommand enum in `src/commands.rs`
-3. Implement service logic using the AWS SDK
-4. Add tests with `#[wstd::test]` attribute
-5. Register the crate in: workspace `Cargo.toml` (covered automatically by
+   (`pub use common_aws_cli::test_utils::*;`), `src/commands.rs`.
+2. Add the service's operations via `tools/generate-ops` (see below) rather
+   than hand-writing the SDK-calling logic — add rows to its CSV and run it
+   once the crate skeleton above exists; it writes each operation's
+   `src/<service>/<operation>.rs` and wires `mod.rs`/`commands.rs`
+   automatically.
+3. Add a test per new operation in `src/<service>/tests.rs` — the generator
+   deliberately never touches this file (see below), so this step stays
+   manual.
+4. Register the crate in: workspace `Cargo.toml` (covered automatically by
    the `packages/*` glob), `packages/wasi-engine/build.rs`'s
    `SERVICE_COMPONENTS`, `packages/wasi-engine/src/main.rs`'s `SERVICES`,
    and `www/aws-cli/src/index-browser.ts`'s `loadComponentModule` switch
-6. Build WASM: `cargo component build -p aws-cli-<service> --target wasm32-wasip2`
-7. Build transpiler: `cd packages/wasi-engine && cargo build` (triggers `build.rs`)
+5. Build WASM: `cargo component build -p aws-cli-<service> --target wasm32-wasip2`
+6. Build transpiler: `cd packages/wasi-engine && cargo build` (triggers `build.rs`)
+
+### Adding Operations to an Existing Service (`tools/generate-ops`)
+
+**Always use this tool to add new operations** (to a new or existing service
+crate) instead of hand-writing the SDK call/response-mapping logic — it
+generates that straight from the real AWS Smithy model, which is far less
+error-prone than guessing field names/types by hand.
+
+1. Add a `service,operation` row to
+   `tools/generate-ops/aws-cli-operations.csv` for each new operation (CSV
+   service token matches the crate's directory suffix, e.g. `ec2`,
+   `cognito-idp`; operation in kebab-case, e.g. `describe-images`).
+2. If the service is new, or its real AWS SDK crate name or Smithy model
+   filename doesn't follow the `aws-sdk-<service>`/`<service>.json` default,
+   add an override in `tools/generate-ops/src/services.rs`
+   (`sdk_crate`/`smithy_model_name`/`service_id`/`crate_dir` — see existing
+   entries like `configservice` → `config` for examples).
+3. Run `cargo run --manifest-path tools/generate-ops/Cargo.toml`. For each
+   new `service,operation` row whose `<operation>.rs` file doesn't already
+   exist, it:
+   - downloads/caches the service's Smithy model from
+     `awslabs/aws-sdk-rust`, parses the operation's real input/output shapes,
+     and writes `packages/aws-cli-<service>/src/<service>/<operation>.rs`
+     with correctly-typed clap args and SDK builder/response-mapping code
+   - auto-wires the new operation into that service's `mod.rs` (new
+     `pub mod` line) and `commands.rs` (import, enum variant, dispatch arm)
+     via targeted text insertion — falls back to printing a `WARN` and
+     leaving `commands.rs` for manual wiring if its structure doesn't match
+     the expected one-enum-plus-dispatch-match shape
+   - **never** touches `tests.rs` — write each new operation's test by hand,
+     mirroring the existing tests in that file (same `SmithyProtocol`
+     variant, same `common-aws-cli::test_utils` HTTP-replay-mock pattern)
+   - is safe to re-run: any operation whose file already exists is left
+     completely untouched, including its `mod.rs`/`commands.rs` wiring
+4. Run `cargo fmt -p aws-cli-<service>`, then `cargo check`/`cargo test`/
+   `cargo clippy --all-targets --all-features --no-deps` for that crate, then
+   `cargo component build -p aws-cli-<service> --target wasm32-wasip2`, then
+   rebuild `wasi-engine` (`cd packages/wasi-engine && cargo build`) to
+   recompose/retranspile the updated component.
+5. Deeply nested response fields are intentionally skipped or dumped via
+   `format!("{:?}", ...)` by the generator — this project's convention is to
+   expose top-level list/describe + get-by-id operations with their simple
+   scalar fields, not every nested sub-structure.
 
 ### Testing WASM Components
 
@@ -158,11 +205,11 @@ Tests use `#[wstd::test]` attribute (not standard `#[tokio::test]`) for WASI com
 
 ```bash
 # Run all component tests
-cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run with verbose logging
 RUST_LOG=trace RUST_BACKTRACE=1 WASMTIME_BACKTRACE_DETAILS=1 \
-  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude aws-cli-integration-tests --exclude aws-cli-common
+  cargo component test --workspace --target wasm32-wasip2 --exclude wasi-engine --exclude integration-tests-aws-cli --exclude common-aws-cli
 
 # Run a specific test
 cargo component test -p aws-cli-sts -- default_config
@@ -476,7 +523,7 @@ Caching strategy includes cargo registry, target directory, and cargo-run-bin to
 
 ## Integration Tests
 
-`packages/aws-cli-integration-tests/tests/integration_test.rs` runs the composed CLI against the
+`packages/integration-tests-aws-cli/tests/integration_test.rs` runs the composed CLI against the
 [AWS emulator](https://xsavikx.github.io/aws-emulator-docker/).
 
 - Locally: `make test-integration` starts the Docker image, runs the tests, and stops the container.

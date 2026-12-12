@@ -1,15 +1,17 @@
+use crate::elbv2::describe_listeners::{DescribeListeners, describe_listeners};
 use crate::elbv2::{
     describe_load_balancers::{DescribeLoadBalancers, describe_load_balancers},
     describe_target_groups::{DescribeTargetGroups, describe_target_groups},
 };
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum Elbv2Commands {
     DescribeLoadBalancers(DescribeLoadBalancers),
     DescribeTargetGroups(DescribeTargetGroups),
+    DescribeListeners(DescribeListeners),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -46,7 +48,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Elbv2 { command } => match command {
                     Elbv2Commands::DescribeLoadBalancers(cfg) => run_json_command!(
@@ -62,6 +64,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_elasticloadbalancingv2::Client,
                         cfg,
                         describe_target_groups
+                    ),
+                    Elbv2Commands::DescribeListeners(cfg) => run_json_command!(
+                        "elasticloadbalancing",
+                        base_opts,
+                        aws_sdk_elasticloadbalancingv2::Client,
+                        cfg,
+                        describe_listeners
                     ),
                 },
             };

@@ -1,9 +1,0 @@
-[package]
-name = "aws-cli-integration-tests"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-publish = false
-
-[dependencies]
-
