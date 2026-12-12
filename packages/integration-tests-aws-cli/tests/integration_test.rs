@@ -404,16 +404,45 @@ const LIST_COMMANDS: &[(&[&str], &str)] = &[
     (&["stepfunctions", "list-state-machines"], "stateMachines"),
 ];
 
+/// Picks a pseudo-random subset of `LIST_COMMANDS` when `INTEGRATION_TEST_SAMPLE` is set to
+/// a fraction below 1 (e.g. "0.4"), so PR runs can cover a smaller, varying slice instead of
+/// every service every time. Unset, unparsable, or >= 1 means run all of them (used on
+/// pushes to main). The shuffle uses `RandomState`'s own per-process random seed rather than
+/// pulling in a `rand` dependency just for this.
+fn sampled_list_commands() -> Vec<&'static (&'static [&'static str], &'static str)> {
+    let frac = std::env::var("INTEGRATION_TEST_SAMPLE")
+        .ok()
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|frac| *frac < 1.0);
+    let Some(frac) = frac else {
+        return LIST_COMMANDS.iter().collect();
+    };
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let keyer = RandomState::new();
+    let mut scored: Vec<_> = LIST_COMMANDS
+        .iter()
+        .map(|entry| {
+            let mut hasher = keyer.build_hasher();
+            entry.0.hash(&mut hasher);
+            (hasher.finish(), entry)
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| *score);
+    let take = ((LIST_COMMANDS.len() as f64 * frac.max(0.0)).ceil() as usize).max(1);
+    scored.into_iter().take(take).map(|(_, entry)| entry).collect()
+}
+
 #[test]
 fn emulator_list_commands() {
+    let commands = sampled_list_commands();
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     let next = AtomicUsize::new(0);
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                while let Some((args, key)) = LIST_COMMANDS.get(next.fetch_add(1, Ordering::SeqCst))
-                {
+                while let Some((args, key)) = commands.get(next.fetch_add(1, Ordering::SeqCst)) {
                     let output = cli(args);
                     let out = stdout(&output);
                     if !output.status.success() || !out.contains(&format!("\"{key}\":")) {
