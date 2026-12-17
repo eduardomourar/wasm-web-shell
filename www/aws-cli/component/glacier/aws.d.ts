@@ -57,6 +57,15 @@ export interface Root {
 */
 export interface InstantiateOptions {
   /**
+  * Whether this instance logs debugging information with `console.debug`.
+  * Bindings contain the statements that log only when they were generated
+  * with the `debug` runtime profile.
+  * Defaults to whether the JCO_DEBUG environment variable is set when
+  * instantiation begins. Later changes to the options or to the
+  * environment do not affect the instance.
+  */
+  debug?: boolean;
+  /**
   * Called with each trap of this instance as it happens, in whichever
   * task: including one a guest left running, which no call of the host's
   * would otherwise fail for. Not called for stopping the instance, which

@@ -4,6 +4,7 @@
  */
 export function provideCredentials(serviceId: string | undefined): Promise<Credentials> | Credentials;
 export function provideRegion(region: Region | undefined): Promise<Region | undefined> | Region | undefined;
+export type Region = string;
 export interface Credentials {
   accessKeyId: string,
   secretAccessKey: string,
@@ -31,4 +32,3 @@ export interface CredentialsErrorProviderError {
 export interface CredentialsErrorUnhandled {
   tag: 'unhandled',
 }
-export type Region = string;

@@ -41,3 +41,40 @@ mod list_user_pools {
         assert_eq!(val["userPools"].as_array().unwrap().len(), 0);
     }
 }
+
+mod describe_user_pool {
+    use super::*;
+    use crate::cognito_idp::describe_user_pool::{DescribeUserPool, describe_user_pool};
+
+    #[test]
+    fn args_default() {
+        let args = DescribeUserPool {
+            user_pool_id: "us-east-1_test".to_string(),
+        };
+        assert_eq!(args.user_pool_id, "us-east-1_test");
+    }
+
+    #[async_test]
+    async fn describe_success() {
+        let json_resp = r#"{"UserPool":{"Id":"us-east-1_test","Name":"my-pool"}}"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                json_resp,
+                SmithyProtocol::AwsJson1_1,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_cognitoidentityprovider::Client::new(&config);
+        let result = describe_user_pool(
+            &client,
+            DescribeUserPool {
+                user_pool_id: "us-east-1_test".to_string(),
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert!(val["userPool"].as_str().unwrap().contains("my-pool"));
+    }
+}

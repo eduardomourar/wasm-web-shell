@@ -26,7 +26,14 @@ impl CustomCaHooks {
         for cert in CertificateDer::pem_file_iter(path)? {
             roots.add(cert?)?;
         }
-        let config = ClientConfig::builder()
+        // rustls offers no non-deprecated `ring`-backed provider constructor (it points
+        // callers toward `aws-lc-rs`, a different backend from the one this crate depends
+        // on); post-quantum algorithm support doesn't matter for trusting a local emulator's
+        // self-signed cert, so keep `ring` and allow its deprecation warning here.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self {

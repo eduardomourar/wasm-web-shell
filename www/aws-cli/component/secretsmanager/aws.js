@@ -36,6 +36,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
   }
   const ASYNC_STATE = new Map();
   const HANDLE_INDEX_SPACES = new Map();
+  const WebAssemblyRuntimeError = WebAssembly.RuntimeError;
   
   function getHandleIndexSpace(key) {
     let space = HANDLE_INDEX_SPACES.get(key);
@@ -47,7 +48,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       space = {
         next: 1,
         free: [],
-        alloc() { return this.free.length > 0 ? this.free.pop() : this.next++; },
+        alloc() {
+          if (this.free.length > 0) { return this.free.pop(); }
+          // (Canonical ABI `Table.add` traps past `Table.MAX_LENGTH`)
+          if (this.next > 2 ** 28 - 1) { throw new WebAssemblyRuntimeError('handle table full'); }
+          return this.next++;
+        },
         release(idx) { this.free.push(idx); },
       };
       HANDLE_INDEX_SPACES.set(key, space);
@@ -69,12 +75,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       return { promise, resolve, reject };
     }
   }
-  
-  const _debugLog = (...args) => {
-    if (!globalThis?.process?.env?.JCO_DEBUG) { return; }
-    console.debug(...args);
-  };
-  
+  const _debugLog = (options?.debug ?? !!globalThis?.process?.env?.JCO_DEBUG) ? (message, ...args) => console.debug(message, ...args) : () => {};
   class Waitable {
     #componentIdx;
     
@@ -101,6 +102,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
     
     componentIdx() { return this.#componentIdx; }
     isInSet() { return this.#waitableSet !== null; }
+    
+    // Whether a synchronous built-in is blocked waiting on this waitable.
+    hasSyncWaiter() { return this.#hasSyncWaiter; }
+    setSyncWaiter(value) { this.#hasSyncWaiter = value; }
     
     idx() { return this.#idx; }
     setIdx(idx) {
@@ -205,7 +210,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
     const INSTANCE_FLAGS = new Map();
     const STORE_TRAP = { error: null, stopped: false, resourceTables: [], stopWaiters: new Set(), disposed: new WeakSet(), onTrap: options?.onTrap ?? null, trapsReported: new WeakSet() };
     const ASYNC_TASKS_BY_COMPONENT_IDX = new Map();
-    const STORE_ASYNC_STATE = { deadlockCheck: null, pendingHostOperations: 0, idleWaiters: new Set() };
+    const STORE_ASYNC_STATE = { deadlockCheck: null, pendingHostOperations: 0, hostOperationsByComponent: null, idleWaiters: new Set(), syncCalls: [], heldResumptions: [] };
     
     function _isIdle() {
       if (STORE_TRAP.error !== null) { return true; }
@@ -221,7 +226,6 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       STORE_ASYNC_STATE.idleWaiters.clear();
       for (const resolve of waiters) { resolve(); }
     }
-    const WebAssemblyRuntimeError = WebAssembly.RuntimeError;
     
     const CORE_TRAP_MESSAGES = new Map([
     ['unreachable', "wasm trap: wasm `unreachable` instruction executed"],
@@ -251,62 +255,137 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       try { STORE_TRAP.onTrap(err); } catch (e) { queueMicrotask(() => { throw e; }); }
     }
     
+    // Trap a call of a non-async-typed function that can no longer go on.
+    //
+    // In the Canonical ABI (`canon_lift`, `not ft.async_`), whenever a thread of
+    // such a call blocks or exits without switching to another thread, the call
+    // resumes a ready thread of its instance, and traps if there is none. The
+    // decision is taken where the thread blocks, so this runs as each thread
+    // within the call blocks or exits, and when the deadlock check runs.
+    //
+    // The call goes on while a thread of its instance is ready; while a stack
+    // within the call has not blocked (it is running, about to resume, or in a
+    // host call, where the host is still running on it); or while host work its
+    // instance started is pending, which may make one of its threads ready.
+    // Threads of other instances are never candidates.
+    function _checkSyncCallBlocked() {
+      if (STORE_TRAP.error !== null || STORE_TRAP.stopped) { return false; }
+      const call = STORE_ASYNC_STATE.syncCalls.at(-1);
+      if (call === undefined || call.task.isResolvedState() || call.task.isRejected()) { return false; }
+      const hostOperations = STORE_ASYNC_STATE.hostOperationsByComponent;
+      // (host work of an unknown instance may be the call's)
+      if (hostOperations?.has(call.componentIdx) || hostOperations?.has(-1)) {
+        return false;
+      }
+      for (const state of ASYNC_STATE.values()) {
+        if (state.componentIdx() === call.componentIdx && state.hasSyncCallCandidate()) { return false; }
+        if (state.hasRunningStackWithin(call)) { return false; }
+      }
+      _trapBlockedStore(call);
+      return true;
+    }
+    
+    // Trap the store because it cannot make progress, failing every unresolved
+    // task that waits. `syncCall` is the call of a non-async-typed function that
+    // blocked, when that is why the store cannot make progress.
+    function _trapBlockedStore(syncCall) {
+      const suspendedTasks = new Set();
+      for (const state of ASYNC_STATE.values()) {
+        for (const meta of state.suspendedTaskMetas()) {
+          suspendedTasks.add(meta.task);
+        }
+      }
+      
+      const unresolvedRoots = new Set();
+      for (const task of suspendedTasks) {
+        const root = task.getRootTask();
+        if (!root.isResolvedState()) { unresolvedRoots.add(root); }
+      }
+      // A task whose threads have all exited unresolved is not pending work:
+      // it can never run again. Whoever waits on it is blocked for good.
+      const exitedTasks = new Set();
+      for (const state of ASYNC_STATE.values()) {
+        for (const task of state.unresolvedExitedTasks()) {
+          exitedTasks.add(task);
+          unresolvedRoots.add(task.getRootTask());
+        }
+      }
+      
+      // With a call of a non-async-typed function in progress, nothing but
+      // its instance's threads may run until it returns, so running out of
+      // ready threads is that call blocking with none to switch to (Canonical
+      // ABI `canon_lift`), rather than a deadlock of the event loop.
+      if (syncCall !== undefined) {
+        unresolvedRoots.add(syncCall.task.getRootTask());
+      }
+      if (unresolvedRoots.size === 0) { return; }
+      
+      const err = new WebAssemblyRuntimeError(
+      syncCall === undefined
+      ? 'wasm trap: deadlock detected: event loop cannot make further progress'
+      : 'cannot block a synchronous task before returning'
+      );
+      // Which tasks were waiting, and on whose behalf. The message stays
+      // exactly what the Canonical ABI calls for, so this rides alongside
+      // it: a deadlock reported from a real program is otherwise a bare
+      // sentence, and the state that produced it is gone by the time
+      // anyone reads the failure.
+      const describeTask = (task) => ({
+        taskID: task.id(),
+        componentIdx: task.componentIdx(),
+        state: task.taskState(),
+        rootTaskID: task.getRootTask().id(),
+      });
+      err.deadlockDetail = {
+        pendingHostOperations: STORE_ASYNC_STATE.pendingHostOperations,
+        suspendedTasks: [...suspendedTasks].map(describeTask),
+        // (a task whose threads all exited unresolved is often what the
+        // others wait on)
+        exitedTasks: [...exitedTasks].map(describeTask),
+        unresolvedRootTaskIDs: [...unresolvedRoots].map((root) => root.id()),
+      };
+      STORE_TRAP.error = err;
+      for (const root of unresolvedRoots) {
+        root.setErrored(err);
+        root.reject(err);
+      }
+      // Exited tasks are rejected too: a synchronous caller waits on the
+      // callee task itself, not on its own root.
+      for (const task of [...suspendedTasks, ...exitedTasks]) {
+        if (!task.isResolvedState() && unresolvedRoots.has(task.getRootTask())) {
+          task.setErrored(err);
+          task.reject(err);
+        }
+      }
+      // A deadlock is a trap of the whole store: no instance may be entered again.
+      for (const state of ASYNC_STATE.values()) { state.markTrapped(err); }
+      for (const state of ASYNC_STATE.values()) {
+        state.abandonLockWaiters();
+        state.abandonEntrySlotWaiters();
+      }
+      for (const state of ASYNC_STATE.values()) { state.runTickLoop(); }
+    }
+    
     function _checkForDeadlock() {
       if (STORE_ASYNC_STATE.deadlockCheck !== null || STORE_TRAP.error !== null) { return; }
       STORE_ASYNC_STATE.deadlockCheck = setTimeout(() => {
         STORE_ASYNC_STATE.deadlockCheck = null;
-        if (STORE_TRAP.error !== null || STORE_ASYNC_STATE.pendingHostOperations > 0) { return; }
-        
-        const suspendedTasks = new Set();
+        if (STORE_TRAP.error !== null) { return; }
+        // A call of a non-async-typed function decides for itself whether it
+        // can go on: host work of the instances it holds back cannot help it.
+        const syncCall = STORE_ASYNC_STATE.syncCalls.at(-1);
+        if (syncCall !== undefined && !syncCall.task.isResolvedState() && !syncCall.task.isRejected()) {
+          _checkSyncCallBlocked();
+          return;
+        }
+        if (STORE_ASYNC_STATE.pendingHostOperations > 0) { return; }
         for (const state of ASYNC_STATE.values()) {
           if (state.hasPendingSchedulerWork()) {
             state.runTickLoop();
             return;
           }
-          for (const meta of state.suspendedTaskMetas()) {
-            suspendedTasks.add(meta.task);
-          }
         }
-        
-        const unresolvedRoots = new Set();
-        for (const task of suspendedTasks) {
-          const root = task.getRootTask();
-          if (!root.isResolvedState()) { unresolvedRoots.add(root); }
-        }
-        if (unresolvedRoots.size === 0) { return; }
-        
-        const err = new WebAssemblyRuntimeError('wasm trap: deadlock detected: event loop cannot make further progress');
-        // Which tasks were waiting, and on whose behalf. The message stays
-        // exactly what the Canonical ABI calls for, so this rides alongside
-        // it: a deadlock reported from a real program is otherwise a bare
-        // sentence, and the state that produced it is gone by the time
-        // anyone reads the failure.
-        err.deadlockDetail = {
-          pendingHostOperations: STORE_ASYNC_STATE.pendingHostOperations,
-          suspendedTasks: [...suspendedTasks].map((task) => ({
-            taskID: task.id(),
-            componentIdx: task.componentIdx(),
-            state: task.taskState(),
-            rootTaskID: task.getRootTask().id(),
-          })),
-          unresolvedRootTaskIDs: [...unresolvedRoots].map((root) => root.id()),
-        };
-        STORE_TRAP.error = err;
-        for (const root of unresolvedRoots) {
-          root.setErrored(err);
-          root.reject(err);
-        }
-        for (const task of suspendedTasks) {
-          if (!task.isResolvedState() && unresolvedRoots.has(task.getRootTask())) {
-            task.setErrored(err);
-            task.reject(err);
-          }
-        }
-        // A deadlock is a trap of the whole store: no instance may be entered again.
-        for (const state of ASYNC_STATE.values()) { state.markTrapped(err); }
-        for (const state of ASYNC_STATE.values()) { state.abandonLockWaiters(); }
-        for (const state of ASYNC_STATE.values()) { state.abandonAdmissionWaiters(); }
-        for (const state of ASYNC_STATE.values()) { state.runTickLoop(); }
+        _trapBlockedStore(undefined);
       }, 0);
     }
     
@@ -331,25 +410,36 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       data() { return this.#data; }
       
+      // Slot of `rep` in `#data`, or -1 if `rep` is outside the table (Canonical
+      // ABI `Table.get`, `Table.MAX_LENGTH`). `rep << 1` would wrap at 2 ** 31
+      // and alias a live entry.
+      #slot(rep) {
+        if (!Number.isInteger(rep) || rep <= 0 || rep > 2 ** 28 - 1) { return -1; }
+        const idx = rep * 2;
+        return idx < this.#data.length ? idx : -1;
+      }
+      
       insert(val) {
         if (this.#space !== null) {
           const rep = this.#space.alloc();
-          this.#data[rep << 1] = val;
-          this.#data[(rep << 1) + 1] = null;
+          this.#data[rep * 2] = val;
+          this.#data[rep * 2 + 1] = null;
           this.#size += 1;
           return rep;
         }
         _debugLog('[RepTable#insert()] args', { val, target: this.target });
         const freeIdx = this.#data[0];
         if (freeIdx === 0) {
+          // (Canonical ABI `Table.add`)
+          const rep = this.#data.length >> 1;
+          if (rep > 2 ** 28 - 1) { throw new WebAssemblyRuntimeError('handle table full'); }
           this.#data.push(val);
           this.#data.push(null);
-          const rep = (this.#data.length >> 1) - 1;
           _debugLog('[RepTable#insert()] inserted', { val, target: this.target, rep });
           this.#size += 1;
           return rep;
         }
-        const placementIdx = freeIdx << 1;
+        const placementIdx = freeIdx * 2;
         if (this.#data[placementIdx] !== RepTable.FREE) {
           throw new Error('corrupt rep table freelist: head does not point at a freed slot');
         }
@@ -365,7 +455,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         _debugLog('[RepTable#get()] args', { rep, target: this.target });
         if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during get, (cannot be 0)'); }
         
-        const baseIdx = rep << 1;
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) { return undefined; }
         const val = this.#data[baseIdx];
         if (val === RepTable.FREE) { return undefined; }
         return val;
@@ -373,21 +464,25 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       contains(rep) {
         _debugLog('[RepTable#contains()] args', { rep, target: this.target });
-        if (rep === 0) { throw new Error('invalid resource rep during contains, (cannot be 0)'); }
+        if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during contains, (cannot be 0)'); }
         
-        const baseIdx = rep << 1;
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) { return false; }
         const val = this.#data[baseIdx];
         return val !== RepTable.FREE && !!val;
       }
       
       remove(rep) {
         _debugLog('[RepTable#remove()] args', { rep, target: this.target });
-        if (rep === 0) { throw new Error('invalid resource rep during remove, (cannot be 0)'); }
+        if (rep === 0) { throw new WebAssemblyRuntimeError('invalid resource rep during remove, (cannot be 0)'); }
+        const baseIdx = this.#slot(rep);
+        if (baseIdx < 0) {
+          throw new WebAssemblyRuntimeError(`unknown handle index ${rep >>> 0}`);
+        }
         if (this.#space !== null) {
-          const baseIdx = rep << 1;
           const val = this.#data[baseIdx];
           if (val === undefined || val === RepTable.FREE) {
-            throw new WebAssemblyRuntimeError(`unknown handle index ${rep}`);
+            throw new WebAssemblyRuntimeError(`unknown handle index ${rep >>> 0}`);
           }
           this.#data[baseIdx] = RepTable.FREE;
           this.#data[baseIdx + 1] = null;
@@ -395,15 +490,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           this.#space.release(rep);
           return val;
         }
-        if (this.#data.length === 2) { throw new Error('invalid'); }
-        
-        const baseIdx = rep << 1;
-        if (baseIdx >= this.#data.length) {
-          throw new Error(`invalid rep [${rep}] during remove, out of range`);
-        }
         const val = this.#data[baseIdx];
         if (val === RepTable.FREE) {
-          throw new WebAssemblyRuntimeError(`double removal of rep [${rep}] (already freed)`);
+          throw new WebAssemblyRuntimeError(`double removal of rep [${rep >>> 0}] (already freed)`);
         }
         
         this.#data[baseIdx] = RepTable.FREE;
@@ -420,7 +509,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         _debugLog('[RepTable#clear()] args', { target: this.target });
         if (this.#space) {
           for (let rep = 1; rep < this.#data.length / 2; rep++) {
-            if (this.#data[(rep << 1) + 1] === null && this.#data[rep << 1] !== RepTable.FREE) {
+            if (this.#data[rep * 2 + 1] === null && this.#data[rep * 2] !== RepTable.FREE) {
               this.#space.release(rep);
             }
           }
@@ -444,16 +533,21 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #componentIdx;
       #callingAsyncImport = false;
-      #syncImportWait = promiseWithResolvers();
+      #syncImportWait;
       #lockHolderTaskID = null;
       #lockWaiters = [];
-      #admissionQueue = [];
+      #numWaitingToEnter = 0;
+      #enteringTaskID = null;
+      #entrySlotWaiters = [];
+      #entrySlotOfferedTo = null;
       #lockHandoffScheduled = false;
       #pendingTaskStarts = 0;
       #parkedTasks = new Map();
       // Suspended threads, oldest first (a Map iterates in insertion
       // order, so no separate queue is kept for them).
       #suspendedThreadsByRef = new Map();
+      // Tasks whose threads all exited before they resolved.
+      #unresolvedExits = new Set();
       #errored = null;
       #trapped = false;
       #trapError = null;
@@ -494,7 +588,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return () => clearTimeout(handle);
       }
       
-      #onExclusiveReleaseHandlers = [];
+      #onExclusiveReleaseHandlers;
       
       #mayLeave = true;
       
@@ -578,12 +672,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #notifySyncImportEnd() {
         const existing = this.#syncImportWait;
-        this.#syncImportWait = promiseWithResolvers();
-        existing.resolve();
+        this.#syncImportWait = undefined;
+        existing?.resolve();
       }
       
       async waitForSyncImportCallEnd() {
-        await this.#syncImportWait.promise;
+        await (this.#syncImportWait ??= promiseWithResolvers()).promise;
       }
       
       setBackpressure(v) {
@@ -602,7 +696,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         const newValue = this.getBackpressure() + 1;
         if (newValue >= 2**16) {
-          throw new Error(`invalid new backpressure value [${newValue}], overflow`);
+          throw new WebAssemblyRuntimeError('backpressure counter overflow');
         }
         return this.setBackpressure(newValue);
       }
@@ -678,13 +772,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
       }
       
-      // The per-slice mutual-exclusion lock for guest execution in this
-      // component instance. Guest slices (callback invocations and
+      // The per-turn mutual-exclusion lock for guest execution in this
+      // component instance. Guest turns (callback invocations and
       // sync-lifted bodies) must be atomic per component even across the
       // JSPI suspensions jco introduces for host imports: wit-bindgen's
       // executors publish per-task state in single linear-memory cells
       // (the wasip3-task pointer, context-local storage discipline) that
-      // an interleaved slice of the same component corrupts
+      // an interleaved turn of the same component corrupts
       //
       // The lock is *owned*: acquisition records the holder task and
       // release is a no-op for anyone else, so a task exiting can no
@@ -738,35 +832,75 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         });
       }
       
-      // Release every queued entry without granting ownership, so that
-      // calls waiting to enter a trapped store fail instead of hanging.
-      // FIFO admission of tasks entering this instance (Canonical ABI
-      // `inst.pending`): a task enters only after every task that asked to
-      // enter before it has entered or given up, so calls enter in the order
-      // they were made, whatever each waits for on the way.
-      takeAdmissionTicket(taskID) {
-        const ticket = { taskID, ...promiseWithResolvers() };
-        this.#admissionQueue.push(ticket);
-        return ticket;
-      }
-      hasPendingAdmissions() { return this.#admissionQueue.length > 0; }
-      waitForAdmissionTurn(ticket) {
-        if (this.#admissionQueue[0] === ticket) { return; }
-        return ticket.promise;
-      }
-      releaseAdmissionTicket(ticket) {
-        const idx = this.#admissionQueue.indexOf(ticket);
-        if (idx === -1) { return; }
-        this.#admissionQueue.splice(idx, 1);
-        if (idx === 0 && this.#admissionQueue.length > 0) {
-          this.#admissionQueue[0].resolve();
+      // Canonical ABI `num_waiting_to_enter` (`Task.enter_implicit_thread`):
+      // while any task waits to enter this instance, a new entry waits at
+      // least once, then only for its own condition. A task that may enter
+      // is never held behind one that may not.
+      numWaitingToEnter() { return this.#numWaitingToEnter; }
+      addWaitingToEnter() { this.#numWaitingToEnter++; }
+      removeWaitingToEnter() {
+        if (this.#numWaitingToEnter === 0) {
+          throw new Error('unexpectedly negative number of tasks waiting to enter');
         }
+        this.#numWaitingToEnter--;
       }
-      // Release every queued entry (the instance trapped): each then fails
-      // in `enter()` instead of waiting forever.
-      abandonAdmissionWaiters() {
-        const tickets = this.#admissionQueue.splice(0);
-        for (const ticket of tickets) { ticket.resolve(); }
+      
+      // The Canonical ABI runs an entered task until it first returns or
+      // blocks before anything else enters. A task entered through `enter()`
+      // runs only once that resolves, so it holds this slot until its first
+      // turn ends, and later entries observe that turn's effects (e.g.
+      // backpressure it set).
+      hasEnteringTask() { return this.#enteringTaskID !== null; }
+      // Whether the slot keeps the given task from entering: another task
+      // holds it, or other tasks wait for it ahead of this one.
+      entrySlotBusy(taskID) {
+        if (this.#enteringTaskID !== null) { return true; }
+        if (this.#entrySlotOfferedTo !== null) { return this.#entrySlotOfferedTo !== taskID; }
+        return this.#entrySlotWaiters.length > 0;
+      }
+      // In the Canonical ABI, a call whose entry finds the slot held would
+      // run after that entry's initial invocation, before any other thread of the
+      // instance. Tasks waiting only for the slot therefore get it in
+      // arrival order as soon as it is free, without going through the
+      // scheduler, which could resume other threads of the instance first.
+      // The returned promise resolves once the slot is offered to the task, which
+      // then enters (`beginEntry`) or passes the slot on (`passEntrySlot`).
+      waitForEntrySlot(taskID) {
+        return new Promise((resolve) => { this.#entrySlotWaiters.push({ taskID, resolve }); });
+      }
+      passEntrySlot(taskID) {
+        if (this.#entrySlotOfferedTo !== taskID) { return false; }
+        this.#entrySlotOfferedTo = null;
+        this.#handOffEntrySlot();
+        return true;
+      }
+      #handOffEntrySlot() {
+        if (this.#enteringTaskID !== null || this.#entrySlotOfferedTo !== null) { return; }
+        const next = this.#entrySlotWaiters.shift();
+        if (!next) {
+          // Tasks waiting to enter through the scheduler may enter now.
+          if (this.#suspendedThreadsByRef.size > 0) { this.runTickLoop(); }
+          return;
+        }
+        this.#entrySlotOfferedTo = next.taskID;
+        next.resolve();
+      }
+      abandonEntrySlotWaiters() {
+        this.#entrySlotOfferedTo = null;
+        for (const waiter of this.#entrySlotWaiters.splice(0)) { waiter.resolve(); }
+      }
+      beginEntry(taskID) {
+        if (this.#enteringTaskID !== null) {
+          throw new Error(`task [${taskID}] cannot enter component [${this.#componentIdx}] while task [${this.#enteringTaskID}] is entering`);
+        }
+        if (this.#entrySlotOfferedTo === taskID) { this.#entrySlotOfferedTo = null; }
+        this.#enteringTaskID = taskID;
+      }
+      endEntry(taskID) {
+        if (this.#enteringTaskID !== taskID) { return false; }
+        this.#enteringTaskID = null;
+        this.#handOffEntrySlot();
+        return true;
       }
       
       abandonLockWaiters() {
@@ -803,7 +937,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         // Make the release observable before handing the lock to the next
-        // asynchronous guest slice.
+        // asynchronous guest turn.
         //
         // Release handlers may expose a lifted value whose consumer immediately
         // performs a synchronous call on the same component; that call must run
@@ -811,15 +945,24 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // lock-free fallback code.
         this.#lockHolderTaskID = null;
         
-        this.#onExclusiveReleaseHandlers = this.#onExclusiveReleaseHandlers.filter(v => !!v);
-        for (const [idx, f] of this.#onExclusiveReleaseHandlers.entries()) {
-          try {
-            this.#onExclusiveReleaseHandlers[idx] = null;
-            f();
-          } catch (err) {
-            _debugLog("error while executing handler for next exclusive release", err);
-            throw err;
+        // Ordinary synchronous exits have no callbacks. When a handler releases the lock
+        // reentrantly, both releases drain the same FIFO. Advance the shared cursor before
+        // calling the handler so it runs once, even if it reenters or throws.
+        const handlers = this.#onExclusiveReleaseHandlers;
+        if (handlers?.callbacks.length) {
+          while (handlers.next < handlers.callbacks.length) {
+            const index = handlers.next++;
+            const fn = handlers.callbacks[index];
+            handlers.callbacks[index] = undefined;
+            try {
+              fn();
+            } catch (err) {
+              _debugLog("error while executing handler for next exclusive release", err);
+              throw err;
+            }
           }
+          handlers.callbacks.length = 0;
+          handlers.next = 0;
         }
         this.#scheduleLockHandoff();
         return true;
@@ -846,7 +989,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       onNextExclusiveRelease(fn) {
         _debugLog('[ComponentAsyncState#()onNextExclusiveRelease] registering');
-        this.#onExclusiveReleaseHandlers.push(fn);
+        const handlers = (this.#onExclusiveReleaseHandlers ??= { callbacks: [], next: 0 });
+        handlers.callbacks.push(fn);
       }
       
       async waitForExclusiveRelease() {
@@ -864,7 +1008,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       suspendTask(args) {
         const { task, ...opts } = args;
-        task.endFirstSlice();
+        task.endInitialInvocationOnBlock();
         return this.suspendThread({ thread: task.defaultThread(), ...opts });
       }
       
@@ -892,6 +1036,28 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
       }
       
+      // Record a task whose last thread exited before it resolved. Nothing
+      // can resolve it any more, so let the deadlock detector account for
+      // whoever waits on it.
+      noteUnresolvedExit(task) {
+        this.#unresolvedExits.add(task);
+        _checkForDeadlock();
+      }
+      
+      // Tasks whose threads all exited unresolved while their root task is
+      // still unresolved. Tasks under a resolved root are forgotten: no
+      // caller can be blocked on them any more.
+      *unresolvedExitedTasks() {
+        for (const task of this.#unresolvedExits) {
+          const root = task.getRootTask();
+          if (root.isResolvedState() || root.isRejected()) {
+            this.#unresolvedExits.delete(task);
+          } else {
+            yield task;
+          }
+        }
+      }
+      
       #removeSuspendedThreadMeta(thread) {
         const meta = this.#suspendedThreadsByRef.get(thread);
         this.#suspendedThreadsByRef.delete(thread);
@@ -899,7 +1065,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
       
       suspendThread(args) {
-        const { thread, readyFn, cancellable, onResume, suspended = false } = args;
+        const { thread, readyFn, cancellable, onResume, suspended = false, switching = false } = args;
         _debugLog('[ComponentAsyncState#suspendThread()]', {
           threadID: thread.id(),
           taskID: thread.taskID(),
@@ -933,6 +1099,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         
         this.runTickLoop();
         _checkForDeadlock();
+        // A thread blocking returns control to a sync call in progress,
+        // which goes on only if it can (Canonical ABI `canon_lift`). A
+        // thread switching straight to another one does not.
+        if (!switching) { this.checkSyncCallBlocked(); }
         
         return promise;
       }
@@ -957,9 +1127,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return this.#suspendedThreadsByRef.get(thread)?.suspended ?? false;
       }
       
+      // Readiness as `thread.{suspend,yield}-then-promote` sees it: the same
+      // condition the scheduler uses, including the exclusive lock (Canonical
+      // ABI `Thread.ready`, whose callback readiness waits for the lock).
       isThreadReady(thread) {
         const meta = this.#suspendedThreadsByRef.get(thread);
-        return !!meta && !meta.suspended && (meta.thread.isRejected() || meta.readyFn());
+        return !!meta && !meta.suspended && this.suspendedThreadReady(thread);
       }
       
       suspendedThreadReady(thread) {
@@ -970,6 +1143,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         if (this.isTrapped() || meta.thread.isRejected()) { return true; }
         if (!meta.readyFn()) { return false; }
+        // Only the implicit thread of a task that takes the exclusive lock
+        // waits for it; threads made by `thread.new-indirect` never do.
+        if (!meta.thread.isImplicit()) { return true; }
         const task = meta.thread.task();
         return !task.needsExclusiveLock()
         || !this.isExclusivelyLocked()
@@ -982,17 +1158,142 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       hasPendingSchedulerWork() {
         if (this.#pendingTaskStarts > 0) { return true; }
         if (this.#lockHandoffScheduled) { return true; }
+        if (this.#heldBySyncCall()) { return false; }
         for (const meta of this.#suspendedThreadsByRef.values()) {
           if (this.suspendedThreadReady(meta.thread)) { return true; }
         }
         return false;
       }
       
+      // A thread of this instance that a sync call into it may resume: a
+      // ready thread of an entered task (Canonical ABI `canon_lift` picks
+      // among the ready threads of `inst.threads`, which a task joins as it
+      // enters). The thread of a task still waiting to enter is no candidate.
+      hasSyncCallCandidate() {
+        for (const thread of this.#suspendedThreadsByRef.keys()) {
+          if (!thread.hasIndex()) { continue; }
+          if (this.suspendedThreadReady(thread)) { return true; }
+        }
+        return false;
+      }
+      
+      // Whether a stack of this instance within the sync call has not
+      // blocked: it runs, is about to resume, or is in a host call. Such a
+      // stack is still running in the Canonical ABI, so the call has not yet
+      // reached the point where it decides whether to trap.
+      hasRunningStackWithin(call) {
+        // A task start or lock handoff in flight runs guest code next.
+        if (this.#pendingTaskStarts > 0 || this.#lockHandoffScheduled) { return true; }
+        const data = this.threads.data();
+        for (let i = 2; i < data.length; i += 2) {
+          const thread = data[i];
+          if (thread === null || typeof thread !== 'object') { continue; }
+          if (this.#suspendedThreadsByRef.has(thread)) { continue; }
+          if (!ComponentAsyncState.#isWithinSyncCall(thread.task(), call)) { continue; }
+          const callee = thread.awaitedCallee();
+          if (callee !== null && !this.#calleeLetsCallerRun(callee)) { continue; }
+          return true;
+        }
+        return false;
+      }
+      
+      // Whether a thread that waits on a callee through a synchronous
+      // lowering is about to resume or runs the callee's code. Once the
+      // callee has entered, its own threads tell whether it still runs. A
+      // callee that waits to enter through the scheduler is blocked.
+      #calleeLetsCallerRun(callee) {
+        if (callee.isResolvedState() || callee.isRejected()) { return true; }
+        if (callee.hasEntered()) { return false; }
+        const state = ASYNC_STATE.get(callee.componentIdx());
+        return state === undefined || !state.isTaskSuspended(callee.id());
+      }
+      
+      checkSyncCallBlocked() {
+        return _checkSyncCallBlocked();
+      }
+      
+      // Calls of non-async-typed functions (Canonical ABI `canon_lift` with
+      // `not ft.async_`) are tracked store-wide, innermost last. Until such a
+      // call's task resolves, the spec resumes only ready threads of the
+      // callee's instance, and traps if there are none; nothing else in the
+      // store runs.
+      beginSyncCall(task) {
+        STORE_ASYNC_STATE.syncCalls.push({ componentIdx: this.#componentIdx, task });
+      }
+      
+      endSyncCall(task) {
+        const syncCalls = STORE_ASYNC_STATE.syncCalls;
+        const idx = syncCalls.findIndex((call) => call.task === task);
+        if (idx === -1) { return; }
+        syncCalls.splice(idx, 1);
+        // Stacks held back by the call resume in the order their promises
+        // settled, unless another sync call still holds them back.
+        const top = syncCalls.at(-1);
+        const held = STORE_ASYNC_STATE.heldResumptions;
+        for (let i = 0; i < held.length; ) {
+          const { task: heldTask, resume } = held[i];
+          if (top !== undefined && !ComponentAsyncState.#isWithinSyncCall(heldTask, top)) {
+            i++;
+            continue;
+          }
+          held.splice(i, 1);
+          resume();
+        }
+        // Instances held back by the call may run again.
+        for (const state of ASYNC_STATE.values()) {
+          if (state.hasPendingSchedulerWork()) { state.runTickLoop(); }
+        }
+      }
+      
+      // Whether a task runs on behalf of a sync call: it belongs to the call's
+      // instance, or the call waits on it through synchronous lowerings (its
+      // stack is part of the call's stack).
+      static #isWithinSyncCall(task, call) {
+        let current = task;
+        for (;;) {
+          if (current === call.task || current.componentIdx() === call.componentIdx) { return true; }
+          const subtask = current.getParentSubtask();
+          if (!subtask || subtask.isAsync) { return false; }
+          current = subtask.getParentTask();
+        }
+      }
+      
+      // Resume a stack of this instance that waited on a promise of the
+      // host. While a sync call into another instance is in progress, only
+      // that instance runs (Canonical ABI `canon_lift`, `not ft.async_`):
+      // the stack resumes once the call has returned.
+      resumeWhenNotHeld(task, resume) {
+        const call = STORE_ASYNC_STATE.syncCalls.at(-1);
+        if (call === undefined || task === null || task === undefined
+        || ComponentAsyncState.#isWithinSyncCall(task, call)) {
+          resume();
+          return;
+        }
+        STORE_ASYNC_STATE.heldResumptions.push({ task, resume });
+      }
+      
+      // Whether a call of a non-async-typed function into another instance
+      // is in progress, so that this instance's threads may not be resumed.
+      #heldBySyncCall() {
+        const top = STORE_ASYNC_STATE.syncCalls.at(-1);
+        return top !== undefined && top.componentIdx !== this.#componentIdx;
+      }
+      
       stop() {
         this.#tickLoop?.();
         this.#tickLoop = null;
         this.abandonLockWaiters();
-        this.abandonAdmissionWaiters();
+        this.abandonEntrySlotWaiters();
+        // Stacks held back by a sync call resume too, to observe the stop.
+        const held = STORE_ASYNC_STATE.heldResumptions;
+        for (let i = 0; i < held.length; ) {
+          if (held[i].task.componentIdx() !== this.#componentIdx) {
+            i++;
+            continue;
+          }
+          const [{ resume }] = held.splice(i, 1);
+          resume();
+        }
         for (const thread of [...this.#suspendedThreadsByRef.keys()]) {
           this.resumeThread(thread);
         }
@@ -1008,9 +1309,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             return;
           }
           if (result === ComponentAsyncState.TickResult.IDLE) {
+            // This also runs while a synchronous call into another
+            // instance holds this one back: the loop keeps polling, so
+            // that it notices readiness and takes part in the store-wide
+            // idle check both during the call and after it ends.
             _checkForDeadlock();
           }
-          // Let resumed microtasks drain before the next slice;
+          // Let resumed microtasks drain before the next turn;
           // otherwise poll at the idle cadence.
           this.#tickLoop = result === ComponentAsyncState.TickResult.RESUMED
           ? ComponentAsyncState.#onNextMacrotask(run)
@@ -1022,6 +1327,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       tick() {
         // (resuming returns immediately below, so the map is never
         // mutated while this loop is still iterating it)
+        const held = this.#heldBySyncCall();
         for (const [thread, meta] of this.#suspendedThreadsByRef) {
           if (!meta || !meta.readyFn) {
             throw new Error(`missing/invalid thread meta despite thread [${thread.id()}] being present`);
@@ -1033,7 +1339,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             return ComponentAsyncState.TickResult.RESUMED;
           }
           
-          if (!this.suspendedThreadReady(thread)) { continue; }
+          if (held || !this.suspendedThreadReady(thread)) { continue; }
           
           _debugLog('[ComponentAsyncState#tick()] resuming thread via tick', {
             threadID: thread.id(),
@@ -1196,7 +1502,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         put(i, ch);
       }
-      return { ptr, len, codepoints: [...str].length };
+      return { ptr, len };
     }
     
     
@@ -1245,10 +1551,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       // Compute the exact allocation size up front. Some older preview1
       // adapters only support an initial allocation, not a subsequent shrink.
       let len = 0;
-      let codepoints = 0;
       for (let i = 0; i < s.length; i++) {
         const ch = s.charCodeAt(i);
-        codepoints++;
         if (ch < 0x80) { len += 1; }
         else if (ch < 0x800) { len += 2; }
         else if (ch >= 0xd800 && ch <= 0xdbff &&
@@ -1259,15 +1563,62 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         } else { len += 3; }
       }
       const ptr = realloc(0, 0, 1, len);
-      const { read, written } = TEXT_ENCODER_UTF8.encodeInto(
-      s,
-      new Uint8Array(memory.buffer, ptr, len),
-      );
+      const out = new Uint8Array(memory.buffer, ptr, len);
+      let { read, written } = TEXT_ENCODER_UTF8.encodeInto(s, out);
       if (read !== s.length || written !== len) {
-        throw new Error('failed to encode whole string');
+        // An encoder may stop before the end although the allocation has
+        // room: Node.js 26.13 leaves out a final character in U+0400 to
+        // U+07FF of a string longer than 32 code units. Encode the rest
+        // here, measuring scalars the same way as the sizing loop above.
+        const failure = 'failed to encode whole string';
+        if (read >>> 0 !== read || read > s.length ||
+        written >>> 0 !== written || written > len) {
+          throw new Error(failure);
+        }
+        // Resuming inside a surrogate pair would encode its second half
+        // as a lone surrogate.
+        if (read > 0 && (s.charCodeAt(read - 1) & 0xfc00) === 0xd800 &&
+        (s.charCodeAt(read) & 0xfc00) === 0xdc00) {
+          throw new Error(failure);
+        }
+        for (let i = read; i < s.length; i++) {
+          let scalar = s.charCodeAt(i);
+          let size = 3;
+          if (scalar < 0x80) { size = 1; }
+          else if (scalar < 0x800) { size = 2; }
+          else if ((scalar & 0xf800) === 0xd800) {
+            const next = s.charCodeAt(i + 1);
+            if (scalar < 0xdc00 && (next & 0xfc00) === 0xdc00) {
+              scalar = 0x10000 + ((scalar - 0xd800) << 10) + (next - 0xdc00);
+              size = 4;
+              i++;
+            } else {
+              // A lone surrogate encodes as U+FFFD, as TextEncoder does.
+              scalar = 0xfffd;
+            }
+          }
+          if (written + size > len) { throw new Error(failure); }
+          
+          // Write the lead byte, then six bits of the scalar in each
+          // continuation byte.
+          if (size === 1) {
+            out[written++] = scalar;
+            continue;
+          }
+          if (size === 2) {
+            out[written++] = 0xc0 | (scalar >> 6);
+          } else if (size === 3) {
+            out[written++] = 0xe0 | (scalar >> 12);
+          } else {
+            out[written++] = 0xf0 | (scalar >> 18);
+            out[written++] = 0x80 | ((scalar >> 12) & 0x3f);
+          }
+          if (size > 2) { out[written++] = 0x80 | ((scalar >> 6) & 0x3f); }
+          out[written++] = 0x80 | (scalar & 0x3f);
+        }
+        if (written !== len) { throw new Error(failure); }
       }
-      const res = { ptr, len, codepoints };
-      return res;
+      return { ptr, len };
     }
     
     const T_FLAG = 1 << 30;
@@ -1278,29 +1629,58 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       rep >>>= 0;
       table._createdReps.add(rep);
       const handle = getHandleIndexSpace(table._componentIdx ?? table).alloc();
-      table[handle << 1] = 0;
-      table[(handle << 1) + 1] = rep + T_OWN;
+      table[handle * 2] = 0;
+      table[handle * 2 + 1] = rep + T_OWN;
       return handle;
+    }
+    
+    
+    function rscTableGet(table, handle) {
+      const scope = table[handle * 2];
+      const val = table[handle * 2 + 1];
+      const own = val >= T_OWN;
+      const rep = own ? val - T_OWN: val;
+      // (a freed or never allocated index has no entry in this table: its
+      // index may belong to another handle kind of the instance; `handle << 1`
+      // would wrap at 2 ** 31 and alias a live entry)
+      // Zero reps are valid; freed entries are identified by the scope flag.
+      if (val === undefined || (scope & T_FLAG) !== 0) {
+        const owner = table._resourcePeers?.find(peer =>
+        peer[handle * 2 + 1] !== undefined && (peer[handle * 2] & T_FLAG) === 0);
+        if (owner) {
+          throw new WebAssemblyRuntimeError(`handle index ${handle} used with the wrong type, expected ${table._resourceKind} but found a different ${owner._resourceKind}`);
+        }
+        throw new WebAssemblyRuntimeError(`unknown handle index ${handle >>> 0}`);
+      }
+      return { rep, scope, own };
     }
     
     const RESOURCE_SCOPE_TASKS = new Map();
     
-    function rscTableRemove(table, handle) {
-      const scope = table[handle << 1];
-      const val = table[(handle << 1) + 1];
+    function rscTableRemove(table, handle, requireOwn = false) {
+      const scope = table[handle * 2];
+      const val = table[handle * 2 + 1];
       const own = val >= T_OWN;
       const rep = own ? val - T_OWN: val;
       // A borrowed entry can store zero without being freed.
       if (val === undefined || (scope & T_FLAG) !== 0) {
-        throw new WebAssemblyRuntimeError(`unknown handle index ${handle}`);
+        const owner = table._resourcePeers?.find(peer =>
+        peer[handle * 2 + 1] !== undefined && (peer[handle * 2] & T_FLAG) === 0);
+        if (owner) {
+          throw new WebAssemblyRuntimeError(`handle index ${handle} used with the wrong type, expected ${table._resourceKind} but found a different ${owner._resourceKind}`);
+        }
+        throw new WebAssemblyRuntimeError(`unknown handle index ${handle >>> 0}`);
+      }
+      if (requireOwn && !own) {
+        throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own');
       }
       if (own && scope !== 0) {
         throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed');
       }
       const borrowTask = own ? undefined : RESOURCE_SCOPE_TASKS.get(scope);
       // Mark the slot freed and give its index back to the instance's space.
-      table[handle << 1] = T_FLAG;
-      table[(handle << 1) + 1] = 0;
+      table[handle * 2] = T_FLAG;
+      table[handle * 2 + 1] = 0;
       getHandleIndexSpace(table._componentIdx ?? table).release(handle);
       borrowTask?.removeBorrowedHandle();
       return { rep, scope, own };
@@ -1442,7 +1822,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       target;
       isAsync;
       isManualAsync;
-      // One execution slice awaited by the conditional cancel trampoline.
+      // One execution turn awaited by the conditional cancel trampoline.
       cancelProgress = null;
       
       constructor(args) {
@@ -1625,7 +2005,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // Starting a nested operation is a task execution boundary.
         // In particular, a cancellation handler may synchronously
         // enter an import which then suspends in the host.  Wake a
-        // supertask that is driving one cancellation slice so an
+        // supertask that is driving one cancellation turn so an
         // async `subtask.cancel` can report BLOCKED without waiting
         // for that nested operation to finish.
         this.#parentTask.notifyProgress();
@@ -1946,23 +2326,6 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       getOrCreateAsyncState(componentIdx).markTrapped(err);
       return err;
     }
-    
-    function _recordTrap(componentIdx, err, convertsRangeErrors = false) {
-      // A built-in reading or writing guest memory past its end fails with a
-      // DataView RangeError: that is the Canonical ABI's out-of-bounds trap.
-      if (convertsRangeErrors && err instanceof RangeError) {
-        err = new WebAssemblyRuntimeError('out of bounds memory access');
-      }
-      if (err instanceof WebAssemblyRuntimeError) {
-        // (a trampoline without a static instance records against the
-        // component whose guest code is running)
-        const idx = componentIdx ?? CURRENT_TASK_META.current?.componentIdx;
-        if (idx !== undefined && idx !== null) {
-          getOrCreateAsyncState(idx).markTrapped(err);
-        }
-      }
-      return err;
-    }
     const ASYNC_DETERMINISM = 'random';
     const _coinFlip = () => { return Math.random() > 0.5; };
     
@@ -2117,6 +2480,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #memoryIdx = null;
       #memory = null;
+      // The memory named by the task's lift, which a memory named by
+      // `task.return` must be: null if the lift names none, undefined if unknown.
+      #liftMemory = undefined;
       
       #callbackFn = null;
       #callbackFnName = null;
@@ -2125,8 +2491,9 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       #getCalleeParamsFn = null;
       #calleeIsAsync = null;
-      #admissionTicket = null;
+      #holdsEntrySlot = false;
       #funcTypeIsAsync = false;
+      #syncCall = false;
       #returnResultTypeIdx = null;
       
       #stringEncoding = null;
@@ -2178,10 +2545,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         this.#isManualAsync = opts?.isManualAsync ?? false;
         this.#preserveFutureResult = opts?.preserveFutureResult ?? false;
         this.#entryFnName = opts.entryFnName;
-        // Tasks that execute guest slices (export calls, fused
+        // Tasks that execute guest turns (export calls, fused
         // callees) default to true; import-handler tasks pass false
         // explicitly (they run host code nested inside the caller's
-        // already-locked slice).
+        // already-locked turn).
         this.#callingWasmExport = opts?.callingWasmExport !== false;
         
         const {
@@ -2221,8 +2588,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           if (!this.#isAsync && !this.#isManualAsync) { return; }
           this.#completionValue = results;
           this.#completionReady = true;
-          // Publish after the current guest slice returns, so a trap
-          // in that slice can still reject the call. Do not wait for
+          // Publish after the current guest turn returns, so a trap
+          // in that turn can still reject the call. Do not wait for
           // task exit: detached work may require further host calls
           // or consumption of a returned resource's stream.
         });
@@ -2295,7 +2662,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           throw new WebAssemblyRuntimeError('borrow handles still remain at the end of the call');
         }
         for (const { table, handle } of this.#resourceLenders) {
-          const idx = handle << 1;
+          const idx = handle * 2;
           const lendCount = table[idx];
           if (!Number.isInteger(lendCount) || lendCount <= 0 || lendCount >= 2**30) {
             throw new Error('invalid resource lender state at scope exit');
@@ -2338,10 +2705,15 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
       
       getReturnMemory() { return this.#memory; }
+      // The string encoding of the lift, which `task.return` must match (null if unknown).
+      getReturnStringEncoding() { return this.#stringEncoding ?? null; }
       setReturnMemory(m) {
         if (m === null) { return; }
         this.#memory = m;
       }
+      
+      getLiftMemory() { return this.#liftMemory; }
+      setLiftMemory(m) { this.#liftMemory = m; }
       
       setReturnLowerFns(fns) { this.#returnLowerFns = fns; }
       getReturnLowerFns() { return this.#returnLowerFns; }
@@ -2363,11 +2735,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       // Registers a newly-created thread as belonging to this task
       // and assigns it its real, *component-instance-scoped* id
-      // (`Task.register_thread` in the canonical ABI) -- threads
-      // are addressed instance-wide (not per-task) so that a
+      // -- threads are addressed instance-wide (not per-task) so that a
       // thread of one task can target a thread of another, e.g.
       // via `thread.resume-later`.
-      addThread(thread) {
+      addThread(thread, opts) {
         // Host (-1) tasks model host-side import handling: there is no
         // component instance behind them, so no instance thread table to
         // register with (and none may be materialised on their behalf).
@@ -2376,29 +2747,47 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           this.#threads.push(thread);
           return thread;
         }
-        const cstate = getOrCreateAsyncState(this.#componentIdx);
-        thread.setId(cstate.threads.insert(thread));
         this.#threads.push(thread);
+        if (!opts?.indexOnEntry) {
+          const cstate = getOrCreateAsyncState(this.#componentIdx);
+          thread.setId(cstate.threads.insert(thread));
+        }
         return thread;
       }
       
-      #checkThreadExit() {
-        if (this.#threads.length === 1 && !this.isResolvedState() && !this.isRejected()) {
-          const err = new WebAssemblyRuntimeError(`(component [${this.#componentIdx}]) task [${this.#id}] exited without resolution`);
-          throw this.#componentIdx === -1 ? err : _recordTrap(this.#componentIdx, err);
-        }
+      // Canonical ABI `Task.enter_implicit_thread`: the implicit thread gets
+      // its index in the instance's thread table once the task enters,
+      // after any wait for backpressure or the exclusive lock, so a task
+      // that is still waiting holds no index.
+      #indexImplicitThread() {
+        const thread = this.defaultThread();
+        if (this.#componentIdx === -1 || !thread || thread.hasIndex()) { return; }
+        const cstate = getOrCreateAsyncState(this.#componentIdx);
+        thread.setId(cstate.threads.insert(thread));
       }
       
-      // Unregisters a thread that has finished running
-      // (`Task.unregister_thread`), freeing its instance-scoped id.
+      // Unregisters a thread that has finished running, freeing its
+      // instance-scoped id.
       removeThread(thread) {
-        this.#checkThreadExit();
         this.settleCompletion();
-        if (this.#componentIdx !== -1) {
-          const cstate = getOrCreateAsyncState(this.#componentIdx);
-          cstate.threads.remove(thread.id());
-        }
+        const cstate = this.#componentIdx === -1
+        ? null
+        : getOrCreateAsyncState(this.#componentIdx);
+        // A task that never entered holds no index to release.
+        if (cstate && thread.hasIndex()) { cstate.threads.remove(thread.id()); }
         this.#threads = this.#threads.filter(t => t !== thread);
+        
+        // The last thread of a task may exit before the task resolves. That
+        // is not a trap (Canonical ABI `Task.exit_implicit_thread`,
+        // component-model#767): the task stays unresolved for good, and only
+        // a caller that waits on it is affected.
+        if (cstate && this.#threads.length === 0 && !this.isResolvedState() && !this.isRejected()) {
+          cstate.noteUnresolvedExit(this);
+        }
+        // A thread exiting returns control to a sync call in progress,
+        // which goes on only if it can (Canonical ABI `canon_lift`).
+        cstate?.checkSyncCallBlocked();
+        
         if (this.#exited && this.#threads.length === 0) {
           clearCurrentThread(this.#componentIdx, this.#id);
         }
@@ -2463,13 +2852,35 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         return this.#getCalleeParamsFn();
       }
       
-      // Legacy manually-async exports are sync-typed in the component
-      // but use JSPI precisely so their guest stack may suspend.
-      // Canonical ABI: only sync-typed callees may not block (`canon_lift`);
-      // an async-lifted callee may, even when called through a sync lowering.
+      // Whether this task's stack can suspend at all. Legacy manually-async
+      // exports are sync-typed in the component but use JSPI precisely so
+      // their guest stack may suspend. A sync-typed task whose stack can
+      // suspend decides whether it may block when it blocks: it traps only
+      // if none of its instance's threads is ready (see `beginSyncCall`).
       mayBlock() { return this.isAsync() || this.isManualAsync() || this.isResolvedState() || this.#funcTypeIsAsync }
       // (an async-typed function may block however it was lifted)
       setFuncTypeIsAsync(v) { this.#funcTypeIsAsync = v; }
+      
+      // Record that this task is a call of a non-async-typed guest function,
+      // in progress until the task resolves. Until then, only threads of its
+      // instance are scheduled, and a block with none of them ready traps
+      // (Canonical ABI `canon_lift`).
+      beginSyncCall() {
+        if (this.#syncCall || this.#funcTypeIsAsync || this.#componentIdx === -1 || this.isResolvedState()) {
+          return;
+        }
+        this.#syncCall = true;
+        getOrCreateAsyncState(this.#componentIdx).beginSyncCall(this);
+      }
+      // Tasks entered for host-side import handling are not guest calls.
+      #beginGuestSyncCall() {
+        if (this.#callingWasmExport) { this.beginSyncCall(); }
+      }
+      #endSyncCall() {
+        if (!this.#syncCall) { return; }
+        this.#syncCall = false;
+        getOrCreateAsyncState(this.#componentIdx).endSyncCall(this);
+      }
       // The interned result type of the task's function (checked by `task.return`)
       setReturnResultTypeIdx(v) { this.#returnResultTypeIdx = v; }
       returnResultTypeIdx() { return this.#returnResultTypeIdx; }
@@ -2499,7 +2910,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             cstate.exclusiveLock(this.#id);
           } else {
             // A host-called sync export arriving while another
-            // task's slice holds the lock: synchronous entry
+            // task's turn holds the lock: synchronous entry
             // cannot wait, and historically this entry silently
             // stole the hold. Run without the lock instead --
             // the holder's bookkeeping stays intact and its
@@ -2511,6 +2922,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
             });
           }
         }
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return true;
       }
       
@@ -2525,17 +2938,16 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         const cstate = getOrCreateAsyncState(this.#componentIdx);
-        if (this.isSync()) {
+        if (!this.#isAsyncEntry()) {
           this.#entered = true;
+          this.#indexImplicitThread();
+          this.#beginGuestSyncCall();
           return true;
         }
-        if (cstate.hasBackpressure()) { return null; }
-        // Entries already queued for this instance go first.
-        if (cstate.hasPendingAdmissions()) { return null; }
-        if (this.needsExclusiveLock()) {
-          if (cstate.isExclusivelyLocked()) { return null; }
-          cstate.exclusiveLock(this.#id);
-        }
+        // Canonical ABI `Task.enter_implicit_thread`: while other tasks
+        // wait to enter, a new entry waits at least once as well.
+        if (cstate.numWaitingToEnter() > 0 || !this.#mayEnter(cstate)) { return null; }
+        if (this.needsExclusiveLock()) { cstate.exclusiveLock(this.#id); }
         
         if (this.deliverPendingCancel({ cancellable: true })) {
           cstate.exclusiveRelease(this.#id);
@@ -2544,6 +2956,8 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         this.#entered = true;
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return true;
       }
       
@@ -2603,94 +3017,120 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // NOTE: concurrent task lifetimes within one component instance are
         // permitted by the Component Model: entry is governed by the
         // backpressure and exclusive-lock checks below (the lock is held per
-        // execution slice, not for the task's lifetime).
+        // execution turn, not for the task's lifetime).
         //
         // Serializing entire task lifetimes here (the former "execution slot" queue)
         // deadlocks pipelines where a parked long-lived task's progress depends on a
         // later entry into the same component.
         
-        // If a task is synchronous then we can avoid component-relevant
-        // tracking and immediately enter.
-        if (this.isSync()) {
+        // Calls to sync-typed functions are not subject to backpressure or
+        // the exclusive lock, and enter immediately.
+        if (!this.#isAsyncEntry()) {
           this.#entered = true;
-          
-          // TODO(breaking): remove once manually-specifying async fns is removed
-          // It is currently possible for an actually sync export to be specified
-          // as async via JSPI
-          if (this.#isManualAsync) {
-            if (this.needsExclusiveLock()) { await cstate.acquireExclusiveLock(this.#id); }
-          }
-          
+          this.#indexImplicitThread();
+          this.#beginGuestSyncCall();
           return this.#entered;
         }
         
-        // Enter in the order the calls were made: queue behind every
-        // earlier entry into this instance, whatever it waits for.
-        const ticket = cstate.takeAdmissionTicket(this.#id);
-        this.#admissionTicket = ticket;
         let entered = false;
         try {
-          entered = await this.#enterQueued(cstate, ticket);
+          entered = await this.#enterImplicitThread(cstate);
           return entered;
         } finally {
-          // An entered task keeps the slot until its first slice ends
-          // (`endFirstSlice`): the next call is admitted once this one
-          // returned, blocked or trapped, as `Store.invoke` runs a call.
-          if (!entered) { this.endFirstSlice(); }
+          if (!entered) { this.endInitialInvocation(); }
         }
       }
       
-      // The first slice of this task ended (it returned, blocked or trapped):
+      // The initial invocation of this task ended (it returned, blocked or trapped):
       // the next entry into the instance may be admitted (Canonical ABI
       // `Store.invoke` runs a call until it first blocks or returns).
-      endFirstSlice() {
-        const ticket = this.#admissionTicket;
-        if (ticket === null) { return; }
-        this.#admissionTicket = null;
-        getOrCreateAsyncState(this.#componentIdx).releaseAdmissionTicket(ticket);
+      endInitialInvocation() {
+        if (!this.#holdsEntrySlot) { return; }
+        this.#holdsEntrySlot = false;
+        getOrCreateAsyncState(this.#componentIdx).endEntry(this.#id);
       }
       
-      async #enterQueued(cstate, ticket) {
-        await cstate.waitForAdmissionTurn(ticket);
-        // Cancelled before it started while it was queued: the task was
-        // retired already and must not park in a wait as a dead entry.
+      // The task's thread blocked: its initial invocation is over, and so is the
+      // initial invocation of each caller that waits on it through a synchronous
+      // lowering, since that caller's thread blocks with it (Canonical ABI
+      // `canon_lower`, whose synchronous caller waits once the callee's
+      // thread has blocked).
+      endInitialInvocationOnBlock() {
+        let task = this;
+        for (;;) {
+          task.endInitialInvocation();
+          const subtask = task.getParentSubtask();
+          if (subtask === null || subtask === undefined || subtask.isAsync) { return; }
+          task = subtask.getParentTask();
+        }
+      }
+      
+      // Whether entry into this task's instance is subject to backpressure
+      // and, when the task needs it, the exclusive lock. In the Canonical ABI
+      // (`Task.enter_implicit_thread`) that is decided by the callee's
+      // function type alone, not by how the caller lowered the call.
+      #isAsyncEntry() {
+        return this.#componentIdx !== -1 && this.#callingWasmExport && this.#funcTypeIsAsync;
+      }
+      
+      // The condition an entering task waits for (Canonical ABI
+      // `has_backpressure`), plus jco's entry slot (see `beginEntry`). A
+      // stackful task does not need the exclusive lock, so it does not wait
+      // for it.
+      #mayEnter(cstate) {
+        if (cstate.entrySlotBusy(this.#id) || cstate.hasBackpressure()) { return false; }
+        return !this.needsExclusiveLock() || !cstate.isExclusivelyLocked();
+      }
+      
+      // Canonical ABI `Task.enter_implicit_thread`. A task waits when it may
+      // not enter yet or other tasks are already waiting to; it then waits
+      // only for its own condition, so it is never held behind a waiting task
+      // that needs the exclusive lock when it does not need the lock itself.
+      async #enterImplicitThread(cstate) {
+        // A task held back only by jco's entry slot is not waiting to
+        // enter in the Canonical ABI's sense: the slot stands for the
+        // initial invocation of an entry the Canonical ABI would have run to
+        // completion already. It waits until the slot is offered to it, then
+        // checks its own condition like any other entry.
+        if (cstate.numWaitingToEnter() === 0 && cstate.entrySlotBusy(this.#id)) {
+          await cstate.waitForEntrySlot(this.#id);
+        }
+        try {
+          return await this.#enterImplicitThreadAfterSlotWait(cstate);
+        } finally {
+          // Entering takes up the offer; otherwise the slot passes on.
+          cstate.passEntrySlot(this.#id);
+        }
+      }
+      async #enterImplicitThreadAfterSlotWait(cstate) {
+        // Cancelled before it started while it waited to be offered the
+        // entry slot: the task was retired already and must not run.
         if (this.isResolvedState() || this.isCancelled()) { return false; }
-        
-        // Wait until there is no backpressure *and* the exclusive lock (if
-        // needed) is ours. Backpressure can be set while we wait for the
-        // lock (by the task holding it), so it's checked again once the lock
-        // is acquired, as the Canonical ABI's `enter_implicit_thread` waits
-        // for both together.
-        while (true) {
-          if (cstate.hasBackpressure()) {
-            cstate.addBackpressureWaiter();
-            
-            const result = await this.waitUntil({
-              readyFn: () => {
-                return !cstate.hasBackpressure();
-              },
-              cancellable: true,
-            });
-            
-            cstate.removeBackpressureWaiter();
-            
-            if (!result || this.isCancelled()) {
-              if (!this.isResolvedState()) { this.cancel(); }
-              return false;
-            }
+        let keepGoing = true;
+        if (cstate.numWaitingToEnter() > 0 || !this.#mayEnter(cstate)) {
+          // This task waits through the scheduler, so other entries
+          // may take the slot meanwhile.
+          cstate.passEntrySlot(this.#id);
+          cstate.addWaitingToEnter();
+          try {
+            // Another entry may run between this task becoming ready and
+            // resuming, so the condition is checked again once resumed.
+            do {
+              keepGoing = await this.waitUntil({
+                readyFn: () => this.#mayEnter(cstate),
+                cancellable: true,
+              });
+            } while (keepGoing && !this.isResolvedState() && !this.isCancelled() && !this.#mayEnter(cstate));
+          } finally {
+            cstate.removeWaitingToEnter();
           }
-          
-          // Acquire the per-slice exclusive lock (FIFO-queued when
-          // contended); the first slice runs under this hold and the
-          // driver loop releases/re-acquires it per slice thereafter.
-          if (this.needsExclusiveLock()) {
-            await cstate.acquireExclusiveLock(this.#id);
-            if (cstate.hasBackpressure()) {
-              cstate.exclusiveRelease(this.#id);
-              continue;
-            }
+          // Cancelled before it started while it waited: the task was
+          // retired already.
+          if (this.isResolvedState() || this.isCancelled()) { return false; }
+          if (!keepGoing && this.#state === AsyncTask.State.CANCEL_DELIVERED) {
+            this.cancel();
+            return false;
           }
-          break;
         }
         
         // The store may have trapped (e.g. a deadlock was detected) while
@@ -2699,29 +3139,26 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         try {
           cstate.throwIfInterrupted();
         } catch (err) {
-          cstate.exclusiveRelease(this.#id);
           this.setErrored(err);
           return false;
         }
+        if (!keepGoing) { return false; }
         
-        // Cancellation-before-start may resolve this task while its
-        // queued lock acquisition is still pending. Acquiring the lock
-        // does not make the already-resolved task runnable again.
-        if (this.isResolvedState() || this.isCancelled()) {
-          cstate.exclusiveRelease(this.#id);
-          return false;
-        }
-        
-        // Cancellation can be requested while entry is waiting for
-        // backpressure or its exclusive lock. Do not execute the guest
-        // after acquiring a lock for a task that should no longer start.
+        // Cancellation can be requested while entry is waiting. Do not
+        // execute the guest for a task that should no longer start.
         if (this.deliverPendingCancel({ cancellable: true })) {
-          cstate.exclusiveRelease(this.#id);
           this.cancel();
           return false;
         }
         
+        // The initial invocation runs under this hold, and the driver loop
+        // releases and re-acquires it per turn thereafter.
+        if (this.needsExclusiveLock()) { cstate.exclusiveLock(this.#id); }
+        cstate.beginEntry(this.#id);
+        this.#holdsEntrySlot = true;
         this.#entered = true;
+        this.#indexImplicitThread();
+        this.#beginGuestSyncCall();
         return this.#entered;
       }
       
@@ -2729,6 +3166,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       isResolvedState() { return this.#state === AsyncTask.State.RESOLVED; }
       isResolved() { return this.#state === AsyncTask.State.RESOLVED; }
       isExited() { return this.#exited; }
+      hasEntered() { return this.#entered; }
       
       async waitUntil(opts) {
         const { readyFn, cancellable } = opts;
@@ -2847,7 +3285,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         : this.defaultThread();
         if (!thread || thread.task() !== this) { throw new Error('invalid current thread for wait'); }
         // Suspending a core Wasm stack retains the task's exclusive
-        // lock. Only a callback return releases it between slices.
+        // lock. Only a callback return releases it between turns.
         return thread.suspend({ ...opts, releaseLock: false });
       }
       
@@ -2919,7 +3357,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       cancel(args) {
         _debugLog('[AsyncTask#cancel()] args', { });
         if (this.taskState() !== AsyncTask.State.CANCEL_DELIVERED) {
-          throw new Error('`task.cancel` called by task which has not been cancelled');
+          throw new WebAssemblyRuntimeError('`task.cancel` called by task which has not been cancelled');
         }
         this.validateResourceBorrowScope();
         this.cancelled = true;
@@ -2928,9 +3366,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // host-driven rejection path (see `reject()`).
         this.onResolve(args?.error ?? null);
         this.#state = AsyncTask.State.RESOLVED;
+        this.#endSyncCall();
         // A task cancelled before entry has no driver loop that can
         // report its exit. Entered tasks notify after releasing their
-        // component slice in `exit()`.
+        // component turn in `exit()`.
         if (!this.#entered) { this.notifyProgress(); }
       }
       
@@ -2972,7 +3411,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
               subtaskID: this.#parentSubtask.id(),
             });
             const callerTask = this.#parentSubtask.getParentTask();
-            _withGlobalCurrentThreadMeta({
+            meta.returnFnResult = _withGlobalCurrentThreadMeta({
               taskID: callerTask.id(),
               threadID: meta.callerThreadID,
               componentIdx: callerTask.componentIdx(),
@@ -3062,6 +3501,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // TODO: do cleanup here to reset the machinery so we can run again?
         
         this.cancel({ error: taskErr });
+        
+        // A task whose threads all exited unresolved has no thread left to
+        // settle its completion on exit, so settle it here.
+        if (this.#exited && this.#threads.length === 0) {
+          this.#settleCompletionPromise();
+        }
       }
       
       resolve(results) {
@@ -3074,12 +3519,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         
         if (this.#state === AsyncTask.State.RESOLVED) {
           if (this.#errored !== null) { throw this.#errored; }
-          throw new Error(`(component [${this.#componentIdx}]) task [${this.#id}]  is already resolved (did you forget to wait for an import?)`);
+          throw new WebAssemblyRuntimeError("task has already resolved");
         }
         
         this.validateResourceBorrowScope();
         
         this.#state = AsyncTask.State.RESOLVED;
+        this.#endSyncCall();
         
         switch (results.length) {
           case 0:
@@ -3107,13 +3553,13 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           taskID: this.#id,
         });
         
-        this.endFirstSlice();
+        this.endInitialInvocation();
+        this.#endSyncCall();
         if (this.#exited)  { throw new Error("task has already exited"); }
         
         // Validate before publishing exit or running its handlers.
         // Otherwise a failed exit leaves #exited true, so the driver
         // cannot finish rejection cleanup and settle the host call.
-        this.#checkThreadExit();
         this.validateResourceBorrowScope();
         
         // Host (-1) tasks have no component instance (and so no async
@@ -3132,7 +3578,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         }
         
         // Ownership-checked: releases only this task's own hold (a
-        // task exiting while another task's slice holds the lock no
+        // task exiting while another task's turn holds the lock no
         // longer clears the foreign hold).
         if (state) { state.exclusiveRelease(this.#id); }
         this.notifyProgress();
@@ -3159,18 +3605,23 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         // calls from unrelated guest components would contend spuriously.
         if (this.#componentIdx === -1) { return false; }
         // Import-handler tasks (CallInterface) run host code nested
-        // inside the calling guest slice, which already holds the
-        // lock; only tasks that execute guest slices need it.
+        // inside the calling guest turn, which already holds the
+        // lock; only tasks that execute guest turns need it.
         if (!this.#callingWasmExport) { return false; }
         // Automatic backpressure only applies to async function
         // types. A sync-typed call may run ready callback threads
         // before returning, so holding this lock would deadlock it.
         if (!this.#funcTypeIsAsync) { return false; }
-        // A sync-lifted callee cannot be reentered until the whole
-        // stackful call returns. This is the Component Model's
-        // automatic-backpressure rule for async-lowered calls.
-        return !this.#isAsync || this.hasCallback() || this.#calleeIsAsync === false;
+        // Canonical ABI `Task.needs_exclusive`: a sync-lifted or
+        // callback-lifted callee needs the lock, a stackful one does not.
+        // This depends on the callee's lift options, not on how the caller
+        // lowered the call.
+        return !this.#liftIsAsync() || this.hasCallback();
       }
+      
+      // Whether the callee was lifted async. Tasks that are not told the
+      // lift options separately were created with them.
+      #liftIsAsync() { return this.#calleeIsAsync ?? this.#isAsync; }
       
       createSubtask(args) {
         _debugLog('[AsyncTask#createSubtask()] args', args);
@@ -3227,6 +3678,23 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       }
     }
     
+    function _recordTrap(componentIdx, err, convertsRangeErrors = false) {
+      // A built-in reading or writing guest memory past its end fails with a
+      // DataView RangeError: that is the Canonical ABI's out-of-bounds trap.
+      if (convertsRangeErrors && err instanceof RangeError) {
+        err = new WebAssemblyRuntimeError('out of bounds memory access');
+      }
+      if (err instanceof WebAssemblyRuntimeError) {
+        // (a trampoline without a static instance records against the
+        // component whose guest code is running)
+        const idx = componentIdx ?? CURRENT_TASK_META.current?.componentIdx;
+        if (idx !== undefined && idx !== null) {
+          getOrCreateAsyncState(idx).markTrapped(err);
+        }
+      }
+      return err;
+    }
+    
     class AsyncThread {
       static State = {
         // Explicitly spawned (`thread.new-indirect`) threads start
@@ -3242,14 +3710,17 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       // *not* per task, since a thread of one task may be
       // targeted (e.g. by `thread.resume-later`) by code
       // running in a different task of the same instance.
-      // Assigned post-construction by `Task#addThread()`, which
-      // is the only code allowed to insert into the instance's
+      // Assigned post-construction by `Task#addThread()`, or for an
+      // implicit thread that waits to enter, once its task enters; the
+      // task is the only code allowed to insert into the instance's
       // thread table.
       #id = null;
       #componentIdx;
       #task;
       #state;
       #startFn = null;
+      #implicit;
+      #awaitedCallee = null;
       storage = [0, 0];
       
       constructor (opts) {
@@ -3272,9 +3743,22 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         } else {
           this.#state = AsyncThread.State.RUNNING;
         }
+        this.#implicit = !opts.startFn;
       }
       
+      // Whether this is its task's implicit thread (not made by `thread.new-indirect`).
+      isImplicit() { return this.#implicit; }
+      
+      // The callee task this thread waits on through a synchronous lowering.
+      // Until the callee settles, the thread is blocked on it (Canonical ABI
+      // `canon_lower`), even though its stack waits on the callee rather than
+      // in the scheduler.
+      awaitedCallee() { return this.#awaitedCallee; }
+      setAwaitedCallee(task) { this.#awaitedCallee = task; }
+      
       id() { return this.#id; }
+      // Whether the thread has been given its index in the instance's thread table.
+      hasIndex() { return this.#id !== null; }
       setId(id) {
         if (this.#id !== null) { throw new Error('thread id can only be assigned once'); }
         this.#id = id;
@@ -3296,7 +3780,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       async suspend(opts) {
         const cstate = getOrCreateAsyncState(this.#componentIdx);
         const task = this.#task;
-        task.endFirstSlice();
+        task.endInitialInvocationOnBlock();
         task.settleCompletion();
         const { cancellable, readyFn, releaseLock = false } = opts;
         if (task.deliverPendingCancel({ cancellable })) { return false; }
@@ -3374,6 +3858,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         getCalleeParamsFn,
         resultPtr,
         callingWasmExport,
+        indexOnEntry,
       } = args;
       if (componentIdx === undefined || componentIdx === null) {
         throw new Error('missing/invalid component instance index while starting task');
@@ -3401,11 +3886,12 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       // Every task starts with a single implicit thread, registered
       // the same way as explicitly spawned ones (`thread.new-indirect`):
-      // `addThread` assigns its real, instance-scoped id.
+      // `addThread` assigns its real, instance-scoped id, unless the
+      // thread is to be indexed once the task enters.
       const newThread = newTask.addThread(new AsyncThread({
         componentIdx,
         task: newTask,
-      }));
+      }), { indexOnEntry });
       const newThreadID = newThread.id();
       
       // NOTE: do not track host tasks
@@ -3461,6 +3947,26 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
           }
         },
       });
+    }
+    
+    
+    function guardCannotLeave(componentIdx, fn, freshContextSlots = false) {
+      return (...args) => {
+        const state = getOrCreateAsyncState(componentIdx);
+        const previousMayLeave = state.mayLeave;
+        
+        // A function which may not leave its component instance cannot
+        // suspend, so it has finished by the time the call returns, even
+        // where the call yields a promise.
+        state.mayLeave = false;
+        if (freshContextSlots) { CURRENT_TASK_META.freshContextSlots = [0, 0]; }
+        try {
+          return fn(...args);
+        } finally {
+          if (freshContextSlots) { CURRENT_TASK_META.freshContextSlots = undefined; }
+          state.mayLeave = previousMayLeave;
+        }
+      };
     }
     
     
@@ -3828,7 +4334,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       if (ctx.useDirectParams) {
         if (ctx.params.length === 0) { throw new Error('expected at least a single i32 argument'); }
-        val = ctx.params[0];
+        val = ctx.params[0] & 0xff;
         ctx.params = ctx.params.slice(1);
         return [val, ctx];
       }
@@ -3852,7 +4358,7 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
       
       if (ctx.useDirectParams) {
         if (ctx.params.length === 0) { throw new Error('expected at least a single i32 argument'); }
-        val = ctx.params[0];
+        val = ctx.params[0] & 0xffff;
         ctx.params = ctx.params.slice(1);
         return [val, ctx];
       }
@@ -4164,8 +4670,10 @@ export function instantiate(getCoreModule, imports, instantiateCore, options) {
         let val;
         if (typedArray !== undefined && (isLE || elemSize32 === 1)) {
           // A list of numbers is its elements' bytes as they are in memory.
+          // Slicing a view copies short lists faster than slicing the buffer,
+          // and the copy is unshared even when the memory is shared.
           ctx.storagePtr = dataPtr + len * elemSize32;
-          val = new typedArray(ctx.memory.buffer.slice(dataPtr, ctx.storagePtr));
+          val = new typedArray(ctx.memory.buffer, dataPtr, len).slice();
         } else {
           val = [];
           for (var i = 0; i < len; i++) {
@@ -4846,7 +5354,9 @@ function _whenIdle() {
   return new Promise((resolve) => { STORE_ASYNC_STATE.idleWaiters.add(resolve); });
 }
 
-function _trackHostOperation(operation) {
+// `componentIdx` is the instance the operation is for, if known: the one
+// whose threads its completion may make ready.
+function _trackHostOperation(operation, componentIdx) {
   if (STORE_TRAP.stopped) { throw STORE_TRAP.error; }
   const result = operation();
   if (result === null ||
@@ -4857,6 +5367,10 @@ function _trackHostOperation(operation) {
   }
   
   STORE_ASYNC_STATE.pendingHostOperations++;
+  const owner = componentIdx ?? -1;
+  // (allocated on first use, so a store without host work pays nothing for it)
+  const byComponent = (STORE_ASYNC_STATE.hostOperationsByComponent ??= new Map());
+  byComponent.set(owner, (byComponent.get(owner) ?? 0) + 1);
   let rejectStopped;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; });
   STORE_TRAP.stopWaiters.add(rejectStopped);
@@ -4864,6 +5378,8 @@ function _trackHostOperation(operation) {
   const tracked = Promise.race([result, stopped]).finally(() => {
     STORE_TRAP.stopWaiters.delete(rejectStopped);
     STORE_ASYNC_STATE.pendingHostOperations--;
+    const remaining = (byComponent.get(owner) ?? 0) - 1;
+    if (remaining > 0) { byComponent.set(owner, remaining); } else { byComponent.delete(owner); }
     if (STORE_ASYNC_STATE.pendingHostOperations < 0) {
       throw new Error('negative pending host operation count');
     }
@@ -4898,14 +5414,6 @@ function _guardTrap(componentIdx, fn, convertsRangeErrors = false) {
     }
   };
 }
-
-function clampGuest(i, min, max) {
-  if (i < min || i > max) {
-    throw new TypeError(`must be between ${min} and ${max}`);
-  }
-  return i;
-}
-
 
 const fetchCompile = url => fetch(url).then(WebAssembly.compileStreaming);
 
@@ -4976,20 +5484,73 @@ function _suspendingImport(componentIdx, fn, syncOnly = false, switchesTask = fa
       return result;
     }
     
-    return (async () => {
-      try {
-        const result = await fn.apply(null, args);
-        // The instance trapped while this stack was suspended: it
-        // must not resume into guest code (Canonical ABI).
-        getOrCreateAsyncState(componentIdx).throwIfInterrupted();
-        return result;
-      } catch (err) {
-        throw _recordTrap(componentIdx, err, convertsRangeErrors);
-      } finally {
+    // A built-in that traps before blocking traps the calling stack at
+    // once, rather than suspending it with a rejected promise that lets
+    // the caller of a not-yet-blocked callee carry on first.
+    let started;
+    try {
+      started = fn.apply(null, args);
+    } catch (err) {
+      CURRENT_TASK_META[componentIdx] = saved;
+      if (!switchesTask) { CURRENT_TASK_META.current = saved; }
+      throw _recordTrap(componentIdx, err, convertsRangeErrors);
+    }
+    
+    // A host import that returns a promise blocks the calling thread.
+    const state = getOrCreateAsyncState(componentIdx);
+    if (callsHost && started !== null && typeof started === 'object' && typeof started.then === 'function') {
+      savedThread?.task.endInitialInvocationOnBlock();
+    }
+    // A result that is not a promise still suspends, as JSPI scheduling expects.
+    const settled = (async () => started)();
+    
+    // The suspended stack resumes in a later job than the one which
+    // settles the promise returned here. The registers must still name
+    // this stack's task when it does, so stacks resume one at a time.
+    let resolveResumption;
+    let rejectResumption;
+    const resumption = new Promise((resolve, reject) => {
+      resolveResumption = resolve;
+      rejectResumption = reject;
+    });
+    
+    // Restore this stack's task and let the stack resume, once every
+    // stack resumed before it has run. Were two stacks released in the
+    // same turn, the second would restore its task before the first had
+    // continued, and the first would run as the second's task.
+    const resume = (deliver) => {
+      const previous = CURRENT_TASK_META.resumed ?? Promise.resolve();
+      CURRENT_TASK_META.resumed = previous.then(() => {
         CURRENT_TASK_META[componentIdx] = saved;
         if (!switchesTask) { CURRENT_TASK_META.current = saved; }
-      }
-    })();
+        try {
+          resolveResumption(deliver());
+        } catch (err) {
+          rejectResumption(_recordTrap(componentIdx, err, convertsRangeErrors));
+        }
+        // The engine reacts to the promise before this does, so the stack
+        // has run until it suspended again or returned by the time this
+        // settles.
+        return resumption.then(() => {}, () => {});
+      });
+    };
+    
+    // Resume once no sync call into another instance holds this
+    // stack back.
+    const release = (deliver) => {
+      state.resumeWhenNotHeld(savedThread?.task, () => resume(deliver));
+    };
+    
+    settled.then(
+    (result) => release(() => {
+      // The instance trapped while this stack was suspended: it
+      // must not resume into guest code (Canonical ABI).
+      state.throwIfInterrupted();
+      return result;
+    }),
+    (err) => release(() => { throw err; }),
+    );
+    return resumption;
   };
 }
 
@@ -5271,45 +5832,19 @@ let gen= (function* _initGenerator () {
   const hostImportModule$4 = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0b, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00, 0x02, 0x1d, 0x03, 0x00, 0x08, 0x6d, 0x61, 0x79, 0x42, 0x6c, 0x6f, 0x63, 0x6b, 0x00, 0x00, 0x00, 0x04, 0x66, 0x61, 0x73, 0x74, 0x00, 0x01, 0x00, 0x04, 0x73, 0x6c, 0x6f, 0x77, 0x00, 0x01, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x03, 0x0a, 0x1a, 0x01, 0x18, 0x00, 0x10, 0x00, 0x04, 0x40, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x10, 0x02, 0x0f, 0x0b, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x10, 0x01, 0x0b]));
   const hostImportModule$5 = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x07, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x02, 0x1d, 0x03, 0x00, 0x08, 0x6d, 0x61, 0x79, 0x42, 0x6c, 0x6f, 0x63, 0x6b, 0x00, 0x00, 0x00, 0x04, 0x66, 0x61, 0x73, 0x74, 0x00, 0x01, 0x00, 0x04, 0x73, 0x6c, 0x6f, 0x77, 0x00, 0x01, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x03, 0x0a, 0x2a, 0x01, 0x28, 0x00, 0x10, 0x00, 0x04, 0x40, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03, 0x20, 0x04, 0x20, 0x05, 0x20, 0x06, 0x10, 0x02, 0x0f, 0x0b, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03, 0x20, 0x04, 0x20, 0x05, 0x20, 0x06, 0x10, 0x01, 0x0b]));
   let exports0;
+  const handleTable0 = [T_FLAG, 0];
+  handleTable0._createdReps = new Set();
+  handleTable0._componentIdx = 0;
+  handleTable0._resourceKind = 'host-defined resource';
   
-  const handleTable5 = [T_FLAG, 0];
-  handleTable5._createdReps = new Set();
-  handleTable5._componentIdx = 0;
+  const captureTable0 = new Map();
+  let captureCnt0= 0;
   
+  STORE_TRAP.resourceTables.push({ handles: handleTable0, captures: captureTable0 });
+  HANDLE_TABLES[0] = handleTable0;
   
-  const captureTable5= new Map();
-  let captureCnt5= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable5, captures: captureTable5 });
-  HANDLE_TABLES[5] = handleTable5;
-  
-  const handleTable6 = [T_FLAG, 0];
-  handleTable6._createdReps = new Set();
-  handleTable6._componentIdx = 0;
-  
-  
-  const captureTable6= new Map();
-  let captureCnt6= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable6, captures: captureTable6 });
-  HANDLE_TABLES[6] = handleTable6;
-  
-  const _trampoline2 = function(arg0) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable5[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable5.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(IncomingBody.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    else {
-      captureTable5.delete(rep2);
-    }
-    rscTableRemove(handleTable5, handle1);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[static]incoming-body.finish"] [Instruction::CallInterface] (sync, @ enter)');
+  const _trampoline6 = _maybeSyncGenerator(function*(arg0) {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="subscribe-duration"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5321,8 +5856,120 @@ let gen= (function* _initGenerator () {
       ({ task, threadID } = createNewCurrentImplicitThread({
         componentIdx: -1,
         isAsync: false,
-        entryFnName: 'IncomingBody.finish',
-        getCallbackFn: () => null,
+        entryFnName: 'subscribeDuration',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    
+    const started = task.enterHost();
+    if (!started) {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+      });
+      // (the deadlock detector records why entry was given up on)
+      throw task.isErrored() ?? new Error("failed to enter task");
+    }
+    
+    let ret;
+    
+    
+    try {
+      ret = yield  _withGlobalCurrentThreadMetaAsync({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => {
+          const hostRet = subscribeDuration(BigInt.asUintN(64, BigInt(arg0)));
+          subtask?.setHostPendingResult(hostRet);
+          return hostRet;
+        }, 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    
+    if (!(ret instanceof Pollable)) {
+      throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
+    }
+    
+    
+    var handle0 = ret[symbolRscHandle];
+    if (!handle0) {
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
+      captureTable0.set(rep, ret);
+      handle0 = rscTableCreateOwn(handleTable0, rep);
+    }
+    
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="subscribe-duration"][Instruction::Return]', {
+      funcName: 'subscribe-duration',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([handle0]);
+    task.exit();
+    return handle0;
+  });
+  _trampoline6.fnName = 'wasi:clocks/monotonic-clock@0.2.12#subscribeDuration';
+  _trampoline6.manuallyAsync = true;
+  
+  const _trampoline7 = function() {
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="now"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'now',
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5360,12 +6007,777 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => IncomingBody.finish(rsc0)),
+        fn: () => _trackHostOperation(() => now(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    DEBUG: _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="now"][Instruction::Return]', {
+      funcName: 'now',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    const taskResult0 = toUint64(ret);
+    task.resolve([taskResult0]);
+    task.exit();
+    return taskResult0;
+  }
+  _trampoline7.fnName = 'wasi:clocks/monotonic-clock@0.2.12#now';
+  const handleTable7 = [T_FLAG, 0];
+  handleTable7._createdReps = new Set();
+  handleTable7._componentIdx = 0;
+  handleTable7._resourceKind = 'host-defined resource';
+  handleTable7._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable7._resourcePeers.push(handleTable7);
+  
+  const captureTable7 = new Map();
+  let captureCnt7= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable7, captures: captureTable7 });
+  HANDLE_TABLES[7] = handleTable7;
+  const handleTable8 = [T_FLAG, 0];
+  handleTable8._createdReps = new Set();
+  handleTable8._componentIdx = 0;
+  handleTable8._resourceKind = 'host-defined resource';
+  handleTable8._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable8._resourcePeers.push(handleTable8);
+  
+  const captureTable8 = new Map();
+  let captureCnt8= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable8, captures: captureTable8 });
+  HANDLE_TABLES[8] = handleTable8;
+  
+  const _trampoline8 = function(arg0) {
+    var handle1 = arg0;
+    var handle1Entry = rscTableGet(handleTable7, handle1); if (!handle1Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+    if (handle1Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+    
+    var rep2 = handle1Entry.rep;
+    var rsc0 = captureTable7.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(Fields.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    else {
+      captureTable7.delete(rep2);
+    }
+    rscTableRemove(handleTable7, handle1);
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]outgoing-request"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'new OutgoingRequest',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => new OutgoingRequest(rsc0), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    
+    if (!(ret instanceof OutgoingRequest)) {
+      throw new TypeError('Resource error: Not a valid \"OutgoingRequest\" resource.');
+    }
+    
+    
+    var handle3 = ret[symbolRscHandle];
+    if (!handle3) {
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt8) >>> 0;
+      captureTable8.set(rep, ret);
+      handle3 = rscTableCreateOwn(handleTable8, rep);
+    }
+    
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]outgoing-request"][Instruction::Return]', {
+      funcName: '[constructor]outgoing-request',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([handle3]);
+    task.exit();
+    return handle3;
+  }
+  _trampoline8.fnName = 'wasi:http/types@0.2.12#new OutgoingRequest';
+  const handleTable9 = [T_FLAG, 0];
+  handleTable9._createdReps = new Set();
+  handleTable9._componentIdx = 0;
+  handleTable9._resourceKind = 'host-defined resource';
+  handleTable9._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable9._resourcePeers.push(handleTable9);
+  
+  const captureTable9 = new Map();
+  let captureCnt9= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable9, captures: captureTable9 });
+  HANDLE_TABLES[9] = handleTable9;
+  
+  const _trampoline11 = function() {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]request-options"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'new RequestOptions',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => new RequestOptions(), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    
+    if (!(ret instanceof RequestOptions)) {
+      throw new TypeError('Resource error: Not a valid \"RequestOptions\" resource.');
+    }
+    
+    
+    var handle0 = ret[symbolRscHandle];
+    if (!handle0) {
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt9) >>> 0;
+      captureTable9.set(rep, ret);
+      handle0 = rscTableCreateOwn(handleTable9, rep);
+    }
+    
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]request-options"][Instruction::Return]', {
+      funcName: '[constructor]request-options',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([handle0]);
+    task.exit();
+    return handle0;
+  }
+  _trampoline11.fnName = 'wasi:http/types@0.2.12#new RequestOptions';
+  
+  const _trampoline12 = function(arg0, arg1, arg2) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable9, handle1).rep;
+    var rsc0 = captureTable9.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(RequestOptions.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant3;
+    switch (arg1) {
+      case 0: {
+        variant3 = undefined;
+        break;
+      }
+      case 1: {
+        variant3 = BigInt.asUintN(64, BigInt(arg2));
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-connect-timeout"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setConnectTimeout',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet4 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setConnectTimeout(variant3), 0),
+      })
+      ;
+      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
+      ? hostRet4
+      : { tag: 'ok', val: hostRet4};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant5 = ret;
+    let variant5_0;
+    switch (variant5.tag) {
+      case 'ok': {
+        const e = variant5.val;
+        variant5_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant5.val;
+        variant5_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-connect-timeout"][Instruction::Return]', {
+      funcName: '[method]request-options.set-connect-timeout',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant5_0]);
+    task.exit();
+    return variant5_0;
+  }
+  _trampoline12.fnName = 'wasi:http/types@0.2.12#setConnectTimeout';
+  
+  const _trampoline13 = function(arg0, arg1, arg2) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable9, handle1).rep;
+    var rsc0 = captureTable9.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(RequestOptions.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant3;
+    switch (arg1) {
+      case 0: {
+        variant3 = undefined;
+        break;
+      }
+      case 1: {
+        variant3 = BigInt.asUintN(64, BigInt(arg2));
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-first-byte-timeout"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setFirstByteTimeout',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet4 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setFirstByteTimeout(variant3), 0),
+      })
+      ;
+      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
+      ? hostRet4
+      : { tag: 'ok', val: hostRet4};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant5 = ret;
+    let variant5_0;
+    switch (variant5.tag) {
+      case 'ok': {
+        const e = variant5.val;
+        variant5_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant5.val;
+        variant5_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-first-byte-timeout"][Instruction::Return]', {
+      funcName: '[method]request-options.set-first-byte-timeout',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant5_0]);
+    task.exit();
+    return variant5_0;
+  }
+  _trampoline13.fnName = 'wasi:http/types@0.2.12#setFirstByteTimeout';
+  
+  const _trampoline14 = function(arg0, arg1, arg2) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable9, handle1).rep;
+    var rsc0 = captureTable9.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(RequestOptions.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant3;
+    switch (arg1) {
+      case 0: {
+        variant3 = undefined;
+        break;
+      }
+      case 1: {
+        variant3 = BigInt.asUintN(64, BigInt(arg2));
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-between-bytes-timeout"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setBetweenBytesTimeout',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet4 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setBetweenBytesTimeout(variant3), 0),
+      })
+      ;
+      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
+      ? hostRet4
+      : { tag: 'ok', val: hostRet4};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant5 = ret;
+    let variant5_0;
+    switch (variant5.tag) {
+      case 'ok': {
+        const e = variant5.val;
+        variant5_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant5.val;
+        variant5_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-between-bytes-timeout"][Instruction::Return]', {
+      funcName: '[method]request-options.set-between-bytes-timeout',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant5_0]);
+    task.exit();
+    return variant5_0;
+  }
+  _trampoline14.fnName = 'wasi:http/types@0.2.12#setBetweenBytesTimeout';
+  const handleTable4 = [T_FLAG, 0];
+  handleTable4._createdReps = new Set();
+  handleTable4._componentIdx = 0;
+  handleTable4._resourceKind = 'host-defined resource';
+  handleTable4._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable4._resourcePeers.push(handleTable4);
+  
+  const captureTable4 = new Map();
+  let captureCnt4= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable4, captures: captureTable4 });
+  HANDLE_TABLES[4] = handleTable4;
+  const handleTable6 = [T_FLAG, 0];
+  handleTable6._createdReps = new Set();
+  handleTable6._componentIdx = 0;
+  handleTable6._resourceKind = 'host-defined resource';
+  handleTable6._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable6._resourcePeers.push(handleTable6);
+  
+  const captureTable6 = new Map();
+  let captureCnt6= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable6, captures: captureTable6 });
+  HANDLE_TABLES[6] = handleTable6;
+  
+  const _trampoline16 = function(arg0) {
+    var handle1 = arg0;
+    var handle1Entry = rscTableGet(handleTable4, handle1); if (!handle1Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+    if (handle1Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+    
+    var rep2 = handle1Entry.rep;
+    var rsc0 = captureTable4.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(IncomingBody.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    else {
+      captureTable4.delete(rep2);
+    }
+    rscTableRemove(handleTable4, handle1);
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[static]incoming-body.finish"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'IncomingBody.finish',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => IncomingBody.finish(rsc0), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5387,12 +6799,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt6) >>> 0;
       captureTable6.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable6, rep);
     }
     
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[static]incoming-body.finish"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[static]incoming-body.finish"][Instruction::Return]', {
       funcName: '[static]incoming-body.finish',
       paramCount: 1,
       async: false,
@@ -5402,32 +6815,22 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle3;
   }
-  _trampoline2.fnName = 'wasi:http/types@0.2.12#IncomingBody.finish';
+  _trampoline16.fnName = 'wasi:http/types@0.2.12#IncomingBody.finish';
   
-  const handleTable0 = [T_FLAG, 0];
-  handleTable0._createdReps = new Set();
-  handleTable0._componentIdx = 0;
-  
-  
-  const captureTable0= new Map();
-  let captureCnt0= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable0, captures: captureTable0 });
-  HANDLE_TABLES[0] = handleTable0;
-  
-  const _trampoline4 = function(arg0) {
+  const _trampoline17 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(FutureTrailers.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5440,7 +6843,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5478,12 +6881,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5515,12 +6918,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
       captureTable0.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable0, rep);
     }
     
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.subscribe"][Instruction::Return]', {
       funcName: '[method]future-trailers.subscribe',
       paramCount: 1,
       async: false,
@@ -5530,32 +6934,34 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle3;
   }
-  _trampoline4.fnName = 'wasi:http/types@0.2.12#subscribe';
+  _trampoline17.fnName = 'wasi:http/types@0.2.12#subscribe';
+  const handleTable10 = [T_FLAG, 0];
+  handleTable10._createdReps = new Set();
+  handleTable10._componentIdx = 0;
+  handleTable10._resourceKind = 'host-defined resource';
+  handleTable10._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable10._resourcePeers.push(handleTable10);
   
-  const handleTable8 = [T_FLAG, 0];
-  handleTable8._createdReps = new Set();
-  handleTable8._componentIdx = 0;
+  const captureTable10 = new Map();
+  let captureCnt10= 0;
   
+  STORE_TRAP.resourceTables.push({ handles: handleTable10, captures: captureTable10 });
+  HANDLE_TABLES[10] = handleTable10;
   
-  const captureTable8= new Map();
-  let captureCnt8= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable8, captures: captureTable8 });
-  HANDLE_TABLES[8] = handleTable8;
-  
-  const _trampoline8 = function(arg0) {
+  const _trampoline18 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable8[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable8.get(rep2);
+    var rep2 = rscTableGet(handleTable10, handle1).rep;
+    var rsc0 = captureTable10.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(FutureIncomingResponse.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5568,7 +6974,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5606,12 +7012,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5643,12 +7049,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
       captureTable0.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable0, rep);
     }
     
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.subscribe"][Instruction::Return]', {
       funcName: '[method]future-incoming-response.subscribe',
       paramCount: 1,
       async: false,
@@ -5658,43 +7065,34 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle3;
   }
-  _trampoline8.fnName = 'wasi:http/types@0.2.12#subscribe';
+  _trampoline18.fnName = 'wasi:http/types@0.2.12#subscribe';
+  const handleTable11 = [T_FLAG, 0];
+  handleTable11._createdReps = new Set();
+  handleTable11._componentIdx = 0;
+  handleTable11._resourceKind = 'host-defined resource';
+  handleTable11._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable11._resourcePeers.push(handleTable11);
   
-  const handleTable9 = [T_FLAG, 0];
-  handleTable9._createdReps = new Set();
-  handleTable9._componentIdx = 0;
+  const captureTable11 = new Map();
+  let captureCnt11= 0;
   
+  STORE_TRAP.resourceTables.push({ handles: handleTable11, captures: captureTable11 });
+  HANDLE_TABLES[11] = handleTable11;
   
-  const captureTable9= new Map();
-  let captureCnt9= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable9, captures: captureTable9 });
-  HANDLE_TABLES[9] = handleTable9;
-  
-  const handleTable7 = [T_FLAG, 0];
-  handleTable7._createdReps = new Set();
-  handleTable7._componentIdx = 0;
-  
-  
-  const captureTable7= new Map();
-  let captureCnt7= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable7, captures: captureTable7 });
-  HANDLE_TABLES[7] = handleTable7;
-  
-  const _trampoline10 = function(arg0) {
+  const _trampoline20 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable9[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable9.get(rep2);
+    var rep2 = rscTableGet(handleTable11, handle1).rep;
+    var rsc0 = captureTable11.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(IncomingResponse.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.headers"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.headers"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5707,7 +7105,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'headers',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5745,12 +7143,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.headers()),
+        fn: () => _trackHostOperation(() => rsc0.headers(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5782,12 +7180,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt7) >>> 0;
       captureTable7.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable7, rep);
     }
     
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.headers"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.headers"][Instruction::Return]', {
       funcName: '[method]incoming-response.headers',
       paramCount: 1,
       async: false,
@@ -5797,21 +7196,22 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle3;
   }
-  _trampoline10.fnName = 'wasi:http/types@0.2.12#headers';
+  _trampoline20.fnName = 'wasi:http/types@0.2.12#headers';
   
-  const _trampoline11 = function(arg0) {
+  const _trampoline21 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable9[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable9.get(rep2);
+    var rep2 = rscTableGet(handleTable11, handle1).rep;
+    var rsc0 = captureTable11.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(IncomingResponse.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.status"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.status"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -5824,7 +7224,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'status',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -5862,12 +7262,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.status()),
+        fn: () => _trackHostOperation(() => rsc0.status(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -5891,854 +7291,45 @@ let gen= (function* _initGenerator () {
       rsc[symbolRscHandle] = undefined;
     }
     curResourceBorrows = [];
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.status"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.status"][Instruction::Return]', {
       funcName: '[method]incoming-response.status',
       paramCount: 1,
       async: false,
       postReturn: false
     });
-    task.resolve([toUint16(ret)]);
+    const taskResult3 = toUint16(ret);
+    task.resolve([taskResult3]);
     task.exit();
-    return toUint16(ret);
+    return taskResult3;
   }
-  _trampoline11.fnName = 'wasi:http/types@0.2.12#status';
+  _trampoline21.fnName = 'wasi:http/types@0.2.12#status';
+  const handleTable3 = [T_FLAG, 0];
+  handleTable3._createdReps = new Set();
+  handleTable3._componentIdx = 0;
+  handleTable3._resourceKind = 'host-defined resource';
+  handleTable3._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable3._resourcePeers.push(handleTable3);
   
-  const _trampoline14 = _maybeSyncGenerator(function*(arg0) {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="subscribe-duration"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'subscribeDuration',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    
-    const started = task.enterHost();
-    if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-      });
-      // (the deadlock detector records why entry was given up on)
-      throw task.isErrored() ?? new Error("failed to enter task");
-    }
-    
-    let ret;
-    
-    
-    try {
-      ret = yield  _withGlobalCurrentThreadMetaAsync({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => {
-          const hostRet = subscribeDuration(BigInt.asUintN(64, BigInt(arg0)));
-          subtask?.setHostPendingResult(hostRet);
-          return hostRet;
-        }),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during async call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    
-    if (!(ret instanceof Pollable)) {
-      throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
-    }
-    
-    
-    var handle0 = ret[symbolRscHandle];
-    if (!handle0) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
-      captureTable0.set(rep, ret);
-      handle0 = rscTableCreateOwn(handleTable0, rep);
-    }
-    
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="subscribe-duration"][Instruction::Return]', {
-      funcName: 'subscribe-duration',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([handle0]);
-    task.exit();
-    return handle0;
-  });
-  _trampoline14.fnName = 'wasi:clocks/monotonic-clock@0.2.12#subscribeDuration';
-  _trampoline14.manuallyAsync = true;
+  const captureTable3 = new Map();
+  let captureCnt3= 0;
   
-  const _trampoline15 = function() {
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="now"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'now',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => now()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:clocks/monotonic-clock@0.2.12", function="now"][Instruction::Return]', {
-      funcName: 'now',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([toUint64(ret)]);
-    task.exit();
-    return toUint64(ret);
-  }
-  _trampoline15.fnName = 'wasi:clocks/monotonic-clock@0.2.12#now';
-  
-  const handleTable10 = [T_FLAG, 0];
-  handleTable10._createdReps = new Set();
-  handleTable10._componentIdx = 0;
-  
-  
-  const captureTable10= new Map();
-  let captureCnt10= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable10, captures: captureTable10 });
-  HANDLE_TABLES[10] = handleTable10;
-  
-  const _trampoline16 = function(arg0) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable7[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable7.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(Fields.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    else {
-      captureTable7.delete(rep2);
-    }
-    rscTableRemove(handleTable7, handle1);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]outgoing-request"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'new OutgoingRequest',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => new OutgoingRequest(rsc0)),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    
-    if (!(ret instanceof OutgoingRequest)) {
-      throw new TypeError('Resource error: Not a valid \"OutgoingRequest\" resource.');
-    }
-    
-    
-    var handle3 = ret[symbolRscHandle];
-    if (!handle3) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt10) >>> 0;
-      captureTable10.set(rep, ret);
-      handle3 = rscTableCreateOwn(handleTable10, rep);
-    }
-    
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]outgoing-request"][Instruction::Return]', {
-      funcName: '[constructor]outgoing-request',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([handle3]);
-    task.exit();
-    return handle3;
-  }
-  _trampoline16.fnName = 'wasi:http/types@0.2.12#new OutgoingRequest';
-  
-  const handleTable11 = [T_FLAG, 0];
-  handleTable11._createdReps = new Set();
-  handleTable11._componentIdx = 0;
-  
-  
-  const captureTable11= new Map();
-  let captureCnt11= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable11, captures: captureTable11 });
-  HANDLE_TABLES[11] = handleTable11;
-  
-  const _trampoline18 = function() {
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]request-options"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'new RequestOptions',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => new RequestOptions()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    
-    if (!(ret instanceof RequestOptions)) {
-      throw new TypeError('Resource error: Not a valid \"RequestOptions\" resource.');
-    }
-    
-    
-    var handle0 = ret[symbolRscHandle];
-    if (!handle0) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt11) >>> 0;
-      captureTable11.set(rep, ret);
-      handle0 = rscTableCreateOwn(handleTable11, rep);
-    }
-    
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]request-options"][Instruction::Return]', {
-      funcName: '[constructor]request-options',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([handle0]);
-    task.exit();
-    return handle0;
-  }
-  _trampoline18.fnName = 'wasi:http/types@0.2.12#new RequestOptions';
-  
-  const _trampoline19 = function(arg0, arg1, arg2) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable11[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable11.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(RequestOptions.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant3;
-    switch (arg1) {
-      case 0: {
-        variant3 = undefined;
-        break;
-      }
-      case 1: {
-        variant3 = BigInt.asUintN(64, BigInt(arg2));
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-connect-timeout"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setConnectTimeout',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet4 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setConnectTimeout(variant3)),
-      })
-      ;
-      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
-      ? hostRet4
-      : { tag: 'ok', val: hostRet4};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant5 = ret;
-    let variant5_0;
-    switch (variant5.tag) {
-      case 'ok': {
-        const e = variant5.val;
-        variant5_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant5.val;
-        variant5_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-connect-timeout"][Instruction::Return]', {
-      funcName: '[method]request-options.set-connect-timeout',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant5_0]);
-    task.exit();
-    return variant5_0;
-  }
-  _trampoline19.fnName = 'wasi:http/types@0.2.12#setConnectTimeout';
-  
-  const _trampoline20 = function(arg0, arg1, arg2) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable11[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable11.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(RequestOptions.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant3;
-    switch (arg1) {
-      case 0: {
-        variant3 = undefined;
-        break;
-      }
-      case 1: {
-        variant3 = BigInt.asUintN(64, BigInt(arg2));
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-first-byte-timeout"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setFirstByteTimeout',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet4 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setFirstByteTimeout(variant3)),
-      })
-      ;
-      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
-      ? hostRet4
-      : { tag: 'ok', val: hostRet4};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant5 = ret;
-    let variant5_0;
-    switch (variant5.tag) {
-      case 'ok': {
-        const e = variant5.val;
-        variant5_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant5.val;
-        variant5_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-first-byte-timeout"][Instruction::Return]', {
-      funcName: '[method]request-options.set-first-byte-timeout',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant5_0]);
-    task.exit();
-    return variant5_0;
-  }
-  _trampoline20.fnName = 'wasi:http/types@0.2.12#setFirstByteTimeout';
-  
-  const _trampoline21 = function(arg0, arg1, arg2) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable11[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable11.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(RequestOptions.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant3;
-    switch (arg1) {
-      case 0: {
-        variant3 = undefined;
-        break;
-      }
-      case 1: {
-        variant3 = BigInt.asUintN(64, BigInt(arg2));
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-between-bytes-timeout"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setBetweenBytesTimeout',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet4 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setBetweenBytesTimeout(variant3)),
-      })
-      ;
-      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
-      ? hostRet4
-      : { tag: 'ok', val: hostRet4};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant5 = ret;
-    let variant5_0;
-    switch (variant5.tag) {
-      case 'ok': {
-        const e = variant5.val;
-        variant5_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant5.val;
-        variant5_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]request-options.set-between-bytes-timeout"][Instruction::Return]', {
-      funcName: '[method]request-options.set-between-bytes-timeout',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant5_0]);
-    task.exit();
-    return variant5_0;
-  }
-  _trampoline21.fnName = 'wasi:http/types@0.2.12#setBetweenBytesTimeout';
-  
-  const handleTable2 = [T_FLAG, 0];
-  handleTable2._createdReps = new Set();
-  handleTable2._componentIdx = 0;
-  
-  
-  const captureTable2= new Map();
-  let captureCnt2= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable2, captures: captureTable2 });
-  HANDLE_TABLES[2] = handleTable2;
+  STORE_TRAP.resourceTables.push({ handles: handleTable3, captures: captureTable3 });
+  HANDLE_TABLES[3] = handleTable3;
   
   const _trampoline23 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable2.get(rep2);
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
+    var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6751,7 +7342,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -6789,12 +7380,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -6826,12 +7417,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
       captureTable0.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable0, rep);
     }
     
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.subscribe"][Instruction::Return]', {
       funcName: '[method]output-stream.subscribe',
       paramCount: 1,
       async: false,
@@ -6842,135 +7434,33 @@ let gen= (function* _initGenerator () {
     return handle3;
   }
   _trampoline23.fnName = 'wasi:io/streams@0.2.12#subscribe';
+  const handleTable2 = [T_FLAG, 0];
+  handleTable2._createdReps = new Set();
+  handleTable2._componentIdx = 0;
+  handleTable2._resourceKind = 'host-defined resource';
+  handleTable2._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable2._resourcePeers.push(handleTable2);
   
-  const _trampoline25 = function(arg0) {
+  const captureTable2 = new Map();
+  let captureCnt2= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable2, captures: captureTable2 });
+  HANDLE_TABLES[2] = handleTable2;
+  
+  const _trampoline24 = function(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable0[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable0.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(Pollable.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.ready"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'ready',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.ready()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.ready"][Instruction::Return]', {
-      funcName: '[method]pollable.ready',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret ? 1 : 0]);
-    task.exit();
-    return ret ? 1 : 0;
-  }
-  _trampoline25.fnName = 'wasi:io/poll@0.2.12#ready';
-  
-  const handleTable3 = [T_FLAG, 0];
-  handleTable3._createdReps = new Set();
-  handleTable3._componentIdx = 0;
-  
-  
-  const captureTable3= new Map();
-  let captureCnt3= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable3, captures: captureTable3 });
-  HANDLE_TABLES[3] = handleTable3;
-  
-  const _trampoline26 = function(arg0) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable3.get(rep2);
+    var rep2 = rscTableGet(handleTable2, handle1).rep;
+    var rsc0 = captureTable2.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(InputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.subscribe"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -6983,7 +7473,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'subscribe',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7021,12 +7511,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.subscribe()),
+        fn: () => _trackHostOperation(() => rsc0.subscribe(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7058,12 +7548,13 @@ let gen= (function* _initGenerator () {
     
     var handle3 = ret[symbolRscHandle];
     if (!handle3) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt0) >>> 0;
       captureTable0.set(rep, ret);
       handle3 = rscTableCreateOwn(handleTable0, rep);
     }
     
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.subscribe"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.subscribe"][Instruction::Return]', {
       funcName: '[method]input-stream.subscribe',
       paramCount: 1,
       async: false,
@@ -7073,10 +7564,10 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle3;
   }
-  _trampoline26.fnName = 'wasi:io/streams@0.2.12#subscribe';
+  _trampoline24.fnName = 'wasi:io/streams@0.2.12#subscribe';
   
-  const _trampoline27 = function() {
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]fields"] [Instruction::CallInterface] (sync, @ enter)');
+  const _trampoline25 = function() {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]fields"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7089,7 +7580,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'new Fields',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7127,12 +7618,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => new Fields()),
+        fn: () => _trackHostOperation(() => new Fields(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7154,12 +7645,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
+      
       const rep = (ret[symbolRscRep] ?? ++captureCnt7) >>> 0;
       captureTable7.set(rep, ret);
       handle0 = rscTableCreateOwn(handleTable7, rep);
     }
     
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]fields"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[constructor]fields"][Instruction::Return]', {
       funcName: '[constructor]fields',
       paramCount: 1,
       async: false,
@@ -7169,7 +7661,113 @@ let gen= (function* _initGenerator () {
     task.exit();
     return handle0;
   }
-  _trampoline27.fnName = 'wasi:http/types@0.2.12#new Fields';
+  _trampoline25.fnName = 'wasi:http/types@0.2.12#new Fields';
+  
+  const _trampoline27 = function(arg0) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable0, handle1).rep;
+    var rsc0 = captureTable0.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(Pollable.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.ready"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'ready',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.ready(), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.ready"][Instruction::Return]', {
+      funcName: '[method]pollable.ready',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    const taskResult3 = ret ? 1 : 0;
+    task.resolve([taskResult3]);
+    task.exit();
+    return taskResult3;
+  }
+  _trampoline27.fnName = 'wasi:io/poll@0.2.12#ready';
   
   const _trampoline31 = function(arg0) {
     let variant0;
@@ -7192,7 +7790,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for expected');
       }
     }
-    _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7205,7 +7803,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'exit',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7243,12 +7841,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => exit(variant0)),
+        fn: () => _trackHostOperation(() => exit(variant0), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7262,7 +7860,7 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit"][Instruction::Return]', {
       funcName: 'exit',
       paramCount: 0,
       async: false,
@@ -7274,7 +7872,7 @@ let gen= (function* _initGenerator () {
   _trampoline31.fnName = 'wasi:cli/exit@0.2.12#exit';
   
   const _trampoline32 = function(arg0) {
-    _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit-with-code"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit-with-code"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7287,7 +7885,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'exitWithCode',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7325,12 +7923,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => exitWithCode(clampGuest(arg0, 0, 255))),
+        fn: () => _trackHostOperation(() => exitWithCode((arg0 & 0xff)), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7344,7 +7942,7 @@ let gen= (function* _initGenerator () {
     }
     
     getOrCreateAsyncState(0).throwIfInterrupted();
-    _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit-with-code"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/exit@0.2.12", function="exit-with-code"][Instruction::Return]', {
       funcName: 'exit-with-code',
       paramCount: 0,
       async: false,
@@ -7358,16 +7956,17 @@ let gen= (function* _initGenerator () {
   const _trampoline33 = _maybeSyncGenerator(function*(arg0) {
     var handle1 = arg0;
     
-    var rep2 = handleTable0[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable0, handle1).rep;
     var rsc0 = captureTable0.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Pollable.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.block"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.block"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7380,7 +7979,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'block',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7412,7 +8011,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -7432,12 +8031,12 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.block();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7461,7 +8060,7 @@ let gen= (function* _initGenerator () {
       rsc[symbolRscHandle] = undefined;
     }
     curResourceBorrows = [];
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.block"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="[method]pollable.block"][Instruction::Return]', {
       funcName: '[method]pollable.block',
       paramCount: 0,
       async: false,
@@ -7474,7 +8073,7 @@ let gen= (function* _initGenerator () {
   _trampoline33.manuallyAsync = true;
   
   const _trampoline34 = function() {
-    _debugLog('[iface="wasi:cli/stdin@0.2.12", function="get-stdin"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stdin@0.2.12", function="get-stdin"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7487,7 +8086,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStdin',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7525,12 +8124,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStdin()),
+        fn: () => _trackHostOperation(() => getStdin(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7552,12 +8151,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt3) >>> 0;
-      captureTable3.set(rep, ret);
-      handle0 = rscTableCreateOwn(handleTable3, rep);
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt2) >>> 0;
+      captureTable2.set(rep, ret);
+      handle0 = rscTableCreateOwn(handleTable2, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stdin@0.2.12", function="get-stdin"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stdin@0.2.12", function="get-stdin"][Instruction::Return]', {
       funcName: 'get-stdin',
       paramCount: 1,
       async: false,
@@ -7570,7 +8170,7 @@ let gen= (function* _initGenerator () {
   _trampoline34.fnName = 'wasi:cli/stdin@0.2.12#getStdin';
   
   const _trampoline35 = function() {
-    _debugLog('[iface="wasi:cli/stdout@0.2.12", function="get-stdout"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stdout@0.2.12", function="get-stdout"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7583,7 +8183,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStdout',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7621,12 +8221,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStdout()),
+        fn: () => _trackHostOperation(() => getStdout(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7648,12 +8248,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt2) >>> 0;
-      captureTable2.set(rep, ret);
-      handle0 = rscTableCreateOwn(handleTable2, rep);
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt3) >>> 0;
+      captureTable3.set(rep, ret);
+      handle0 = rscTableCreateOwn(handleTable3, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stdout@0.2.12", function="get-stdout"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stdout@0.2.12", function="get-stdout"][Instruction::Return]', {
       funcName: 'get-stdout',
       paramCount: 1,
       async: false,
@@ -7666,7 +8267,7 @@ let gen= (function* _initGenerator () {
   _trampoline35.fnName = 'wasi:cli/stdout@0.2.12#getStdout';
   
   const _trampoline36 = function() {
-    _debugLog('[iface="wasi:cli/stderr@0.2.12", function="get-stderr"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/stderr@0.2.12", function="get-stderr"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -7679,7 +8280,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getStderr',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -7717,12 +8318,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getStderr()),
+        fn: () => _trackHostOperation(() => getStderr(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -7744,12 +8345,13 @@ let gen= (function* _initGenerator () {
     
     var handle0 = ret[symbolRscHandle];
     if (!handle0) {
-      const rep = (ret[symbolRscRep] ?? ++captureCnt2) >>> 0;
-      captureTable2.set(rep, ret);
-      handle0 = rscTableCreateOwn(handleTable2, rep);
+      
+      const rep = (ret[symbolRscRep] ?? ++captureCnt3) >>> 0;
+      captureTable3.set(rep, ret);
+      handle0 = rscTableCreateOwn(handleTable3, rep);
     }
     
-    _debugLog('[iface="wasi:cli/stderr@0.2.12", function="get-stderr"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/stderr@0.2.12", function="get-stderr"][Instruction::Return]', {
       funcName: 'get-stderr',
       paramCount: 1,
       async: false,
@@ -7765,345 +8367,7 @@ let gen= (function* _initGenerator () {
   let realloc0;
   let realloc0Async;
   
-  const _trampoline37 = function(arg0) {
-    _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-arguments"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'getArguments',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => getArguments()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    var vec1 = ret;
-    var len1 = vec1.length;
-    var result1 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len1 * 8);
-    
-    result1>>>= 0;
-    if (result1 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result1 > memory0.buffer.byteLength || len1 > Math.floor((memory0.buffer.byteLength - result1) / 8)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
-    }
-    
-    if (result1 < 0 || len1 < 0 || len1 > 33554431 || result1 > memory0.buffer.byteLength || len1 > Math.floor((memory0.buffer.byteLength - result1) / 8)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec1.length; i++) {
-      const e = vec1[i];
-      const base = result1 + i * 8;
-      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
-      var ptr0= encodeRes.ptr;
-      var len0 = encodeRes.len;
-      
-      dataView(memory0).setUint32((base) + 4, len0, true);
-      dataView(memory0).setUint32((base) + 0, ptr0, true);
-    }
-    dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len1, true);
-    dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result1, true);
-    _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-arguments"][Instruction::Return]', {
-      funcName: 'get-arguments',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline37.fnName = 'wasi:cli/environment@0.2.12#getArguments';
-  
-  const _trampoline38 = function(arg0) {
-    _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-environment"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'getEnvironment',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => getEnvironment()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    var vec3 = ret;
-    var len3 = vec3.length;
-    var result3 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len3 * 16);
-    
-    result3>>>= 0;
-    if (result3 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 16)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
-    }
-    
-    if (result3 < 0 || len3 < 0 || len3 > 16777215 || result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 16)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec3.length; i++) {
-      const e = vec3[i];
-      const base = result3 + i * 16;var [tuple0_0, tuple0_1] = e;
-      
-      var encodeRes = _utf8AllocateAndEncode(tuple0_0, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
-      var ptr1= encodeRes.ptr;
-      var len1 = encodeRes.len;
-      
-      dataView(memory0).setUint32((base) + 4, len1, true);
-      dataView(memory0).setUint32((base) + 0, ptr1, true);
-      
-      var encodeRes = _utf8AllocateAndEncode(tuple0_1, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
-      var ptr2= encodeRes.ptr;
-      var len2 = encodeRes.len;
-      
-      dataView(memory0).setUint32((base) + 12, len2, true);
-      dataView(memory0).setUint32((base) + 8, ptr2, true);
-    }
-    dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len3, true);
-    dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result3, true);
-    _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-environment"][Instruction::Return]', {
-      funcName: 'get-environment',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline38.fnName = 'wasi:cli/environment@0.2.12#getEnvironment';
-  
-  const _trampoline39 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
+  const _trampoline37 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     let variant1;
     switch (arg0) {
       case 0: {
@@ -8114,11 +8378,12 @@ let gen= (function* _initGenerator () {
         var ptr0 = (arg1 >>> 0) >>> 0;
         var len0 = arg2 >>> 0;
         
-        if (ptr0 > memory0.buffer.byteLength || len0 > Math.floor((memory0.buffer.byteLength - ptr0) / 1)) {
+        var buffer0 = memory0.buffer;
+        if (ptr0 + len0 * 1 > buffer0.byteLength) {
           throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
         }
         
-        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr0, len0));
+        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer0, ptr0, len0));
         variant1 = result0;
         break;
       }
@@ -8126,7 +8391,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for option');
       }
     }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="component:providers-adapter/providers", function="provide-region"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8139,7 +8404,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'provideRegion',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -8171,7 +8436,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -8191,12 +8456,12 @@ let gen= (function* _initGenerator () {
           const hostRet = provideRegion(variant1);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -8217,38 +8482,14 @@ let gen= (function* _initGenerator () {
       const e = variant3;
       dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
       
-      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
       var ptr2= encodeRes.ptr;
       var len2 = encodeRes.len;
       
       dataView(memory0).setUint32(((arg3 >>> 0)) + 8, len2, true);
       dataView(memory0).setUint32(((arg3 >>> 0)) + 4, ptr2, true);
     }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-region"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="component:providers-adapter/providers", function="provide-region"][Instruction::Return]', {
       funcName: 'provide-region',
       paramCount: 0,
       async: false,
@@ -8257,10 +8498,10 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   });
-  _trampoline39.fnName = 'component:providers-adapter/providers#provideRegion';
-  _trampoline39.manuallyAsync = true;
+  _trampoline37.fnName = 'component:providers-adapter/providers#provideRegion';
+  _trampoline37.manuallyAsync = true;
   
-  const _trampoline40 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
+  const _trampoline38 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3) {
     let variant1;
     switch (arg0) {
       case 0: {
@@ -8271,11 +8512,12 @@ let gen= (function* _initGenerator () {
         var ptr0 = (arg1 >>> 0) >>> 0;
         var len0 = arg2 >>> 0;
         
-        if (ptr0 > memory0.buffer.byteLength || len0 > Math.floor((memory0.buffer.byteLength - ptr0) / 1)) {
+        var buffer0 = memory0.buffer;
+        if (ptr0 + len0 * 1 > buffer0.byteLength) {
           throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
         }
         
-        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr0, len0));
+        var result0 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer0, ptr0, len0));
         variant1 = result0;
         break;
       }
@@ -8283,7 +8525,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for option');
       }
     }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-credentials"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="component:providers-adapter/providers", function="provide-credentials"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8296,7 +8538,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'provideCredentials',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8328,7 +8570,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -8347,7 +8589,7 @@ let gen= (function* _initGenerator () {
           const hostRet = provideCredentials(variant1);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet2 !== null && typeof hostRet2 === 'object' && (hostRet2.tag === 'ok' || hostRet2.tag === 'err')
@@ -8366,62 +8608,14 @@ let gen= (function* _initGenerator () {
         dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
         var {accessKeyId: v3_0, secretAccessKey: v3_1, sessionToken: v3_2, expiresAfter: v3_3, accountId: v3_4 } = e;
         
-        var encodeRes = _utf8AllocateAndEncode(v3_0, ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        }), memory0);
+        var encodeRes = _utf8AllocateAndEncode(v3_0, realloc0, memory0);
         var ptr4= encodeRes.ptr;
         var len4 = encodeRes.len;
         
         dataView(memory0).setUint32(((arg3 >>> 0)) + 12, len4, true);
         dataView(memory0).setUint32(((arg3 >>> 0)) + 8, ptr4, true);
         
-        var encodeRes = _utf8AllocateAndEncode(v3_1, ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        }), memory0);
+        var encodeRes = _utf8AllocateAndEncode(v3_1, realloc0, memory0);
         var ptr5= encodeRes.ptr;
         var len5 = encodeRes.len;
         
@@ -8434,31 +8628,7 @@ let gen= (function* _initGenerator () {
           const e = variant7;
           dataView(memory0).setInt8(((arg3 >>> 0)) + 24, 1, true);
           
-          var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-            const state = getOrCreateAsyncState(0);
-            const previousMayLeave = state.mayLeave;
-            const meta = _getGlobalCurrentThreadMeta(0);
-            const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-            const previousStorage = thread?.storage;
-            if (thread) { thread.storage = [0, 0]; }
-            state.mayLeave = false;
-            const restore = () => {
-              state.mayLeave = previousMayLeave;
-              if (thread) { thread.storage = previousStorage; }
-            };
-            let result;
-            try {
-              result = realloc0(...args);
-            } catch (err) {
-              restore();
-              throw err;
-            }
-            if (result && typeof result.then === 'function') {
-              return Promise.resolve(result).finally(restore);
-            }
-            restore();
-            return result;
-          }), memory0);
+          var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
           var ptr6= encodeRes.ptr;
           var len6 = encodeRes.len;
           
@@ -8480,31 +8650,7 @@ let gen= (function* _initGenerator () {
           const e = variant10;
           dataView(memory0).setInt8(((arg3 >>> 0)) + 56, 1, true);
           
-          var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-            const state = getOrCreateAsyncState(0);
-            const previousMayLeave = state.mayLeave;
-            const meta = _getGlobalCurrentThreadMeta(0);
-            const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-            const previousStorage = thread?.storage;
-            if (thread) { thread.storage = [0, 0]; }
-            state.mayLeave = false;
-            const restore = () => {
-              state.mayLeave = previousMayLeave;
-              if (thread) { thread.storage = previousStorage; }
-            };
-            let result;
-            try {
-              result = realloc0(...args);
-            } catch (err) {
-              restore();
-              throw err;
-            }
-            if (result && typeof result.then === 'function') {
-              return Promise.resolve(result).finally(restore);
-            }
-            restore();
-            return result;
-          }), memory0);
+          var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
           var ptr9= encodeRes.ptr;
           var len9 = encodeRes.len;
           
@@ -8550,11 +8696,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="component:providers-adapter/providers", function="provide-credentials"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="component:providers-adapter/providers", function="provide-credentials"][Instruction::Return]', {
       funcName: 'provide-credentials',
       paramCount: 0,
       async: false,
@@ -8563,11 +8709,11 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   });
-  _trampoline40.fnName = 'component:providers-adapter/providers#provideCredentials';
-  _trampoline40.manuallyAsync = true;
+  _trampoline38.fnName = 'component:providers-adapter/providers#provideCredentials';
+  _trampoline38.manuallyAsync = true;
   
-  const _trampoline41 = function(arg0) {
-    _debugLog('[iface="wasi:random/insecure-seed@0.2.12", function="insecure-seed"] [Instruction::CallInterface] (sync, @ enter)');
+  const _trampoline39 = function(arg0) {
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-arguments"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8579,8 +8725,8 @@ let gen= (function* _initGenerator () {
       ({ task, threadID } = createNewCurrentImplicitThread({
         componentIdx: -1,
         isAsync: false,
-        entryFnName: 'insecureSeed',
-        getCallbackFn: () => null,
+        entryFnName: 'getArguments',
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -8618,12 +8764,228 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => insecureSeed()),
+        fn: () => _trackHostOperation(() => getArguments(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    var vec1 = ret;
+    var len1 = vec1.length;
+    var result1 = realloc0(0, 0, 4, len1 * 8);
+    result1 >>>= 0;
+    if (result1 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result1;
+      if (remaining < 0 || len1 > Math.floor(remaining / 8)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    }
+    if (result1 < 0 || len1 < 0 || len1 > 33554431 || result1 > memory0.buffer.byteLength || len1 > Math.floor((memory0.buffer.byteLength - result1) / 8)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
+    for (let i = 0; i < len1; i++) {
+      const e = vec1[i];
+      const base = result1 + i * 8;
+      var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
+      var ptr0= encodeRes.ptr;
+      var len0 = encodeRes.len;
+      
+      dataView(memory0).setUint32((base) + 4, len0, true);
+      dataView(memory0).setUint32((base) + 0, ptr0, true);
+    }
+    dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len1, true);
+    dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result1, true);
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-arguments"][Instruction::Return]', {
+      funcName: 'get-arguments',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline39.fnName = 'wasi:cli/environment@0.2.12#getArguments';
+  
+  const _trampoline40 = function(arg0) {
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-environment"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'getEnvironment',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => getEnvironment(), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    var vec3 = ret;
+    var len3 = vec3.length;
+    var result3 = realloc0(0, 0, 4, len3 * 16);
+    result3 >>>= 0;
+    if (result3 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result3;
+      if (remaining < 0 || len3 > Math.floor(remaining / 16)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    }
+    if (result3 < 0 || len3 < 0 || len3 > 16777215 || result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 16)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
+    for (let i = 0; i < len3; i++) {
+      const e = vec3[i];
+      const base = result3 + i * 16;var [tuple0_0, tuple0_1] = e;
+      
+      var encodeRes = _utf8AllocateAndEncode(tuple0_0, realloc0, memory0);
+      var ptr1= encodeRes.ptr;
+      var len1 = encodeRes.len;
+      
+      dataView(memory0).setUint32((base) + 4, len1, true);
+      dataView(memory0).setUint32((base) + 0, ptr1, true);
+      
+      var encodeRes = _utf8AllocateAndEncode(tuple0_1, realloc0, memory0);
+      var ptr2= encodeRes.ptr;
+      var len2 = encodeRes.len;
+      
+      dataView(memory0).setUint32((base) + 12, len2, true);
+      dataView(memory0).setUint32((base) + 8, ptr2, true);
+    }
+    dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len3, true);
+    dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result3, true);
+    DEBUG: _debugLog('[iface="wasi:cli/environment@0.2.12", function="get-environment"][Instruction::Return]', {
+      funcName: 'get-environment',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline40.fnName = 'wasi:cli/environment@0.2.12#getEnvironment';
+  
+  const _trampoline41 = function(arg0) {
+    DEBUG: _debugLog('[iface="wasi:random/insecure-seed@0.2.12", function="insecure-seed"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'insecureSeed',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => insecureSeed(), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -8640,7 +9002,7 @@ let gen= (function* _initGenerator () {
     var [tuple0_0, tuple0_1] = ret;
     dataView(memory0).setBigInt64(((arg0 >>> 0)) + 0, toUint64(tuple0_0), true);
     dataView(memory0).setBigInt64(((arg0 >>> 0)) + 8, toUint64(tuple0_1), true);
-    _debugLog('[iface="wasi:random/insecure-seed@0.2.12", function="insecure-seed"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:random/insecure-seed@0.2.12", function="insecure-seed"][Instruction::Return]', {
       funcName: 'insecure-seed',
       paramCount: 0,
       async: false,
@@ -8650,31 +9012,33 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline41.fnName = 'wasi:random/insecure-seed@0.2.12#insecureSeed';
+  const handleTable1 = [T_FLAG, 0];
+  handleTable1._createdReps = new Set();
+  handleTable1._componentIdx = 0;
+  handleTable1._resourceKind = 'host-defined resource';
+  handleTable1._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable1._resourcePeers.push(handleTable1);
   
-  const handleTable4 = [T_FLAG, 0];
-  handleTable4._createdReps = new Set();
-  handleTable4._componentIdx = 0;
+  const captureTable1 = new Map();
+  let captureCnt1= 0;
   
-  
-  const captureTable4= new Map();
-  let captureCnt4= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable4, captures: captureTable4 });
-  HANDLE_TABLES[4] = handleTable4;
+  STORE_TRAP.resourceTables.push({ handles: handleTable1, captures: captureTable1 });
+  HANDLE_TABLES[1] = handleTable1;
   
   const _trampoline42 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable4[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable4.get(rep2);
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
+    var rsc0 = captureTable3.get(rep2);
     if (!rsc0) {
-      rsc0 = Object.create(OutgoingBody.prototype);
+      rsc0 = Object.create(OutputStream.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-body.write"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.check-write"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8686,8 +9050,8 @@ let gen= (function* _initGenerator () {
       ({ task, threadID } = createNewCurrentImplicitThread({
         componentIdx: -1,
         isAsync: false,
-        entryFnName: 'write',
-        getCallbackFn: () => null,
+        entryFnName: 'checkWrite',
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8724,7 +9088,1686 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.write()),
+        fn: () => _trackHostOperation(() => rsc0.checkWrite(), 0),
+      })
+      ;
+      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
+      ? hostRet3
+      : { tag: 'ok', val: hostRet3};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
+        dataView(memory0).setBigInt64(((arg1 >>> 0)) + 8, toUint64(e), true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
+        var variant5 = e;
+        switch (variant5.tag) {
+          case 'last-operation-failed': {
+            const e = variant5.val;
+            dataView(memory0).setInt8(((arg1 >>> 0)) + 8, 0, true);
+            
+            if (!(e instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
+            }
+            
+            
+            var handle4 = e[symbolRscHandle];
+            if (!handle4) {
+              
+              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, e);
+              handle4 = rscTableCreateOwn(handleTable1, rep);
+            }
+            
+            dataView(memory0).setInt32(((arg1 >>> 0)) + 12, handle4, true);
+            break;
+          }
+          case 'closed': {
+            dataView(memory0).setInt8(((arg1 >>> 0)) + 8, 1, true);
+            break;
+          }
+          default: {
+            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant5.tag)}\` (received \`${variant5}\`) specified for \`StreamError\``);
+          }
+        }
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.check-write"][Instruction::Return]', {
+      funcName: '[method]output-stream.check-write',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline42.fnName = 'wasi:io/streams@0.2.12#checkWrite';
+  
+  const _trampoline43 = function(arg0, arg1, arg2, arg3) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
+    var rsc0 = captureTable3.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutputStream.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    var ptr3 = (arg1 >>> 0) >>> 0;
+    var len3 = arg2;
+    if (ptr3 < 0 || len3 < 0 || len3 > 268435455 || ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
+    if (ptr3 % 1 !== 0) throw new TypeError(`list pointer [${ptr3}] is not aligned to 1`);
+    var result3 = new Uint8Array(memory0.buffer, ptr3, len3).slice();
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.write"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'write',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet4 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.write(result3), 0),
+      })
+      ;
+      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
+      ? hostRet4
+      : { tag: 'ok', val: hostRet4};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant7 = ret;
+    switch (variant7.tag) {
+      case 'ok': {
+        const e = variant7.val;
+        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant7.val;
+        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
+        var variant6 = e;
+        switch (variant6.tag) {
+          case 'last-operation-failed': {
+            const e = variant6.val;
+            dataView(memory0).setInt8(((arg3 >>> 0)) + 4, 0, true);
+            
+            if (!(e instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
+            }
+            
+            
+            var handle5 = e[symbolRscHandle];
+            if (!handle5) {
+              
+              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, e);
+              handle5 = rscTableCreateOwn(handleTable1, rep);
+            }
+            
+            dataView(memory0).setInt32(((arg3 >>> 0)) + 8, handle5, true);
+            break;
+          }
+          case 'closed': {
+            dataView(memory0).setInt8(((arg3 >>> 0)) + 4, 1, true);
+            break;
+          }
+          default: {
+            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant6.tag)}\` (received \`${variant6}\`) specified for \`StreamError\``);
+          }
+        }
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.write"][Instruction::Return]', {
+      funcName: '[method]output-stream.write',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline43.fnName = 'wasi:io/streams@0.2.12#write';
+  
+  const _trampoline44 = function(arg0, arg1, arg2, arg3) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
+    var rsc0 = captureTable3.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutputStream.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    var handle4 = arg1;
+    
+    var rep5 = rscTableGet(handleTable2, handle4).rep;
+    var rsc3 = captureTable2.get(rep5);
+    if (!rsc3) {
+      rsc3 = Object.create(InputStream.prototype);
+      Object.defineProperty(rsc3, symbolRscHandle, { writable: true, value: handle4});
+      Object.defineProperty(rsc3, symbolRscRep, { writable: true, value: rep5});
+      
+    }
+    
+    curResourceBorrows.push(rsc3);
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.splice"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'splice',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet6 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.splice(rsc3, BigInt.asUintN(64, BigInt(arg2))), 0),
+      })
+      ;
+      ret = hostRet6 !== null && typeof hostRet6 === 'object' && (hostRet6.tag === 'ok' || hostRet6.tag === 'err')
+      ? hostRet6
+      : { tag: 'ok', val: hostRet6};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant9 = ret;
+    switch (variant9.tag) {
+      case 'ok': {
+        const e = variant9.val;
+        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
+        dataView(memory0).setBigInt64(((arg3 >>> 0)) + 8, toUint64(e), true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant9.val;
+        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
+        var variant8 = e;
+        switch (variant8.tag) {
+          case 'last-operation-failed': {
+            const e = variant8.val;
+            dataView(memory0).setInt8(((arg3 >>> 0)) + 8, 0, true);
+            
+            if (!(e instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
+            }
+            
+            
+            var handle7 = e[symbolRscHandle];
+            if (!handle7) {
+              
+              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, e);
+              handle7 = rscTableCreateOwn(handleTable1, rep);
+            }
+            
+            dataView(memory0).setInt32(((arg3 >>> 0)) + 12, handle7, true);
+            break;
+          }
+          case 'closed': {
+            dataView(memory0).setInt8(((arg3 >>> 0)) + 8, 1, true);
+            break;
+          }
+          default: {
+            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant8.tag)}\` (received \`${variant8}\`) specified for \`StreamError\``);
+          }
+        }
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.splice"][Instruction::Return]', {
+      funcName: '[method]output-stream.splice',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline44.fnName = 'wasi:io/streams@0.2.12#splice';
+  
+  const _trampoline45 = function(arg0, arg1, arg2) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable2, handle1).rep;
+    var rsc0 = captureTable2.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(InputStream.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.read"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'read',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet3 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.read(BigInt.asUintN(64, BigInt(arg1))), 0),
+      })
+      ;
+      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
+      ? hostRet3
+      : { tag: 'ok', val: hostRet3};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant7 = ret;
+    switch (variant7.tag) {
+      case 'ok': {
+        const e = variant7.val;
+        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
+        var val4 = e;
+        var len4 = Array.isArray(val4) ? val4.length : val4.byteLength;
+        var ptr4 = realloc0(0, 0, 1, len4 * 1);
+        ptr4 >>>= 0;
+        {
+          const remaining = memory0.buffer.byteLength - ptr4;
+          if (remaining < 0 || len4 > remaining) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+        }
+        
+        let valData4;
+        const valLenBytes4 = len4 * 1;
+        if (Array.isArray(val4)) {
+          // Regular array likely containing numbers, write values to memory
+          let offset = 0;
+          const dv4 = new DataView(memory0.buffer);
+          for (const v of val4) {
+            _requireValidNumericPrimitive('u8', v);
+            dv4.setUint8(ptr4+ offset, v, true);
+            offset += 1;
+          }
+        } else {
+          // TypedArray / ArrayBuffer-like, direct copy
+          valData4 = new Uint8Array(val4.buffer || val4, val4.byteOffset, valLenBytes4);
+          const out4 = new Uint8Array(memory0.buffer, ptr4, valLenBytes4);
+          out4.set(valData4);
+        }
+        
+        dataView(memory0).setUint32(((arg2 >>> 0)) + 8, len4, true);
+        dataView(memory0).setUint32(((arg2 >>> 0)) + 4, ptr4, true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant7.val;
+        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 1, true);
+        var variant6 = e;
+        switch (variant6.tag) {
+          case 'last-operation-failed': {
+            const e = variant6.val;
+            dataView(memory0).setInt8(((arg2 >>> 0)) + 4, 0, true);
+            
+            if (!(e instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
+            }
+            
+            
+            var handle5 = e[symbolRscHandle];
+            if (!handle5) {
+              
+              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, e);
+              handle5 = rscTableCreateOwn(handleTable1, rep);
+            }
+            
+            dataView(memory0).setInt32(((arg2 >>> 0)) + 8, handle5, true);
+            break;
+          }
+          case 'closed': {
+            dataView(memory0).setInt8(((arg2 >>> 0)) + 4, 1, true);
+            break;
+          }
+          default: {
+            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant6.tag)}\` (received \`${variant6}\`) specified for \`StreamError\``);
+          }
+        }
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.read"][Instruction::Return]', {
+      funcName: '[method]input-stream.read',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline45.fnName = 'wasi:io/streams@0.2.12#read';
+  
+  const _trampoline46 = _maybeSyncGenerator(function*(arg0, arg1) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable3, handle1).rep;
+    var rsc0 = captureTable3.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutputStream.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.blocking-flush"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'blockingFlush',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    
+    const started = task.enterHost();
+    if (!started) {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+      });
+      // (the deadlock detector records why entry was given up on)
+      throw task.isErrored() ?? new Error("failed to enter task");
+    }
+    
+    let ret;
+    
+    try {
+      const hostRet3 = yield  _withGlobalCurrentThreadMetaAsync({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => {
+          const hostRet = rsc0.blockingFlush();
+          subtask?.setHostPendingResult(hostRet);
+          return hostRet;
+        }, 0),
+      })
+      ;
+      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
+      ? hostRet3
+      : { tag: 'ok', val: hostRet3};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
+        var variant5 = e;
+        switch (variant5.tag) {
+          case 'last-operation-failed': {
+            const e = variant5.val;
+            dataView(memory0).setInt8(((arg1 >>> 0)) + 4, 0, true);
+            
+            if (!(e instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
+            }
+            
+            
+            var handle4 = e[symbolRscHandle];
+            if (!handle4) {
+              
+              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, e);
+              handle4 = rscTableCreateOwn(handleTable1, rep);
+            }
+            
+            dataView(memory0).setInt32(((arg1 >>> 0)) + 8, handle4, true);
+            break;
+          }
+          case 'closed': {
+            dataView(memory0).setInt8(((arg1 >>> 0)) + 4, 1, true);
+            break;
+          }
+          default: {
+            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant5.tag)}\` (received \`${variant5}\`) specified for \`StreamError\``);
+          }
+        }
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.blocking-flush"][Instruction::Return]', {
+      funcName: '[method]output-stream.blocking-flush',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  });
+  _trampoline46.fnName = 'wasi:io/streams@0.2.12#blockingFlush';
+  _trampoline46.manuallyAsync = true;
+  
+  const _trampoline47 = function(arg0, arg1) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable1, handle1).rep;
+    var rsc0 = captureTable1.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(Error$1.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:io/error@0.2.12", function="[method]error.to-debug-string"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'toDebugString',
+        
+        callbackFnName: null,
+        errHandling: 'none',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    
+    try {
+      ret = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.toDebugString(), 0),
+      })
+      ;
+    } catch (err) {
+      
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
+        taskID: task.id(),
+        subtaskID: task.getParentSubtask()?.id(),
+        err,
+      });
+      getOrCreateAsyncState(0).markTrapped(err);
+      task.setErrored(err);
+      task.reject(err);
+      task.exit();
+      throw err;
+      
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    
+    var encodeRes = _utf8AllocateAndEncode(ret, realloc0, memory0);
+    var ptr3= encodeRes.ptr;
+    var len3 = encodeRes.len;
+    
+    dataView(memory0).setUint32(((arg1 >>> 0)) + 4, len3, true);
+    dataView(memory0).setUint32(((arg1 >>> 0)) + 0, ptr3, true);
+    DEBUG: _debugLog('[iface="wasi:io/error@0.2.12", function="[method]error.to-debug-string"][Instruction::Return]', {
+      funcName: '[method]error.to-debug-string',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline47.fnName = 'wasi:io/error@0.2.12#toDebugString';
+  
+  const _trampoline48 = function(arg0, arg1, arg2, arg3) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable8, handle1).rep;
+    var rsc0 = captureTable8.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingRequest.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant4;
+    switch (arg1) {
+      case 0: {
+        variant4= {
+          tag: 'get',
+        };
+        break;
+      }
+      case 1: {
+        variant4= {
+          tag: 'head',
+        };
+        break;
+      }
+      case 2: {
+        variant4= {
+          tag: 'post',
+        };
+        break;
+      }
+      case 3: {
+        variant4= {
+          tag: 'put',
+        };
+        break;
+      }
+      case 4: {
+        variant4= {
+          tag: 'delete',
+        };
+        break;
+      }
+      case 5: {
+        variant4= {
+          tag: 'connect',
+        };
+        break;
+      }
+      case 6: {
+        variant4= {
+          tag: 'options',
+        };
+        break;
+      }
+      case 7: {
+        variant4= {
+          tag: 'trace',
+        };
+        break;
+      }
+      case 8: {
+        variant4= {
+          tag: 'patch',
+        };
+        break;
+      }
+      case 9: {
+        var ptr3 = (arg2 >>> 0) >>> 0;
+        var len3 = arg3 >>> 0;
+        
+        var buffer3 = memory0.buffer;
+        if (ptr3 + len3 * 1 > buffer3.byteLength) {
+          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
+        }
+        
+        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+        variant4= {
+          tag: 'other',
+          val: result3
+        };
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for Method');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-method"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setMethod',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet5 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setMethod(variant4), 0),
+      })
+      ;
+      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
+      ? hostRet5
+      : { tag: 'ok', val: hostRet5};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    let variant6_0;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        variant6_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        variant6_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-method"][Instruction::Return]', {
+      funcName: '[method]outgoing-request.set-method',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant6_0]);
+    task.exit();
+    return variant6_0;
+  }
+  _trampoline48.fnName = 'wasi:http/types@0.2.12#setMethod';
+  
+  const _trampoline49 = function(arg0, arg1, arg2, arg3, arg4) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable8, handle1).rep;
+    var rsc0 = captureTable8.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingRequest.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant5;
+    switch (arg1) {
+      case 0: {
+        variant5 = undefined;
+        break;
+      }
+      case 1: {
+        let variant4;
+        switch (arg2) {
+          case 0: {
+            variant4= {
+              tag: 'HTTP',
+            };
+            break;
+          }
+          case 1: {
+            variant4= {
+              tag: 'HTTPS',
+            };
+            break;
+          }
+          case 2: {
+            var ptr3 = (arg3 >>> 0) >>> 0;
+            var len3 = arg4 >>> 0;
+            
+            var buffer3 = memory0.buffer;
+            if (ptr3 + len3 * 1 > buffer3.byteLength) {
+              throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
+            }
+            
+            var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+            variant4= {
+              tag: 'other',
+              val: result3
+            };
+            break;
+          }
+          default: {
+            throw new TypeError('invalid variant discriminant for Scheme');
+          }
+        }
+        variant5 = variant4;
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-scheme"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setScheme',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet6 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setScheme(variant5), 0),
+      })
+      ;
+      ret = hostRet6 !== null && typeof hostRet6 === 'object' && (hostRet6.tag === 'ok' || hostRet6.tag === 'err')
+      ? hostRet6
+      : { tag: 'ok', val: hostRet6};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant7 = ret;
+    let variant7_0;
+    switch (variant7.tag) {
+      case 'ok': {
+        const e = variant7.val;
+        variant7_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant7.val;
+        variant7_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-scheme"][Instruction::Return]', {
+      funcName: '[method]outgoing-request.set-scheme',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant7_0]);
+    task.exit();
+    return variant7_0;
+  }
+  _trampoline49.fnName = 'wasi:http/types@0.2.12#setScheme';
+  
+  const _trampoline50 = function(arg0, arg1, arg2, arg3) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable8, handle1).rep;
+    var rsc0 = captureTable8.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingRequest.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant4;
+    switch (arg1) {
+      case 0: {
+        variant4 = undefined;
+        break;
+      }
+      case 1: {
+        var ptr3 = (arg2 >>> 0) >>> 0;
+        var len3 = arg3 >>> 0;
+        
+        var buffer3 = memory0.buffer;
+        if (ptr3 + len3 * 1 > buffer3.byteLength) {
+          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
+        }
+        
+        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+        variant4 = result3;
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-authority"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setAuthority',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet5 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setAuthority(variant4), 0),
+      })
+      ;
+      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
+      ? hostRet5
+      : { tag: 'ok', val: hostRet5};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    let variant6_0;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        variant6_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        variant6_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-authority"][Instruction::Return]', {
+      funcName: '[method]outgoing-request.set-authority',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant6_0]);
+    task.exit();
+    return variant6_0;
+  }
+  _trampoline50.fnName = 'wasi:http/types@0.2.12#setAuthority';
+  
+  const _trampoline51 = function(arg0, arg1, arg2, arg3) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable8, handle1).rep;
+    var rsc0 = captureTable8.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingRequest.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    let variant4;
+    switch (arg1) {
+      case 0: {
+        variant4 = undefined;
+        break;
+      }
+      case 1: {
+        var ptr3 = (arg2 >>> 0) >>> 0;
+        var len3 = arg3 >>> 0;
+        
+        var buffer3 = memory0.buffer;
+        if (ptr3 + len3 * 1 > buffer3.byteLength) {
+          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
+        }
+        
+        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
+        variant4 = result3;
+        break;
+      }
+      default: {
+        throw new TypeError('invalid variant discriminant for option');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-path-with-query"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'setPathWithQuery',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet5 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.setPathWithQuery(variant4), 0),
+      })
+      ;
+      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
+      ? hostRet5
+      : { tag: 'ok', val: hostRet5};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    let variant6_0;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        variant6_0 = 0;
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        variant6_0 = 1;
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-path-with-query"][Instruction::Return]', {
+      funcName: '[method]outgoing-request.set-path-with-query',
+      paramCount: 1,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([variant6_0]);
+    task.exit();
+    return variant6_0;
+  }
+  _trampoline51.fnName = 'wasi:http/types@0.2.12#setPathWithQuery';
+  const handleTable5 = [T_FLAG, 0];
+  handleTable5._createdReps = new Set();
+  handleTable5._componentIdx = 0;
+  handleTable5._resourceKind = 'host-defined resource';
+  handleTable5._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable5._resourcePeers.push(handleTable5);
+  
+  const captureTable5 = new Map();
+  let captureCnt5= 0;
+  
+  STORE_TRAP.resourceTables.push({ handles: handleTable5, captures: captureTable5 });
+  HANDLE_TABLES[5] = handleTable5;
+  
+  const _trampoline52 = function(arg0, arg1) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable8, handle1).rep;
+    var rsc0 = captureTable8.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingRequest.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.body"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'body',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet3 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.body(), 0),
+      })
+      ;
+      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
+      ? hostRet3
+      : { tag: 'ok', val: hostRet3};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant5 = ret;
+    switch (variant5.tag) {
+      case 'ok': {
+        const e = variant5.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
+        
+        if (!(e instanceof OutgoingBody)) {
+          throw new TypeError('Resource error: Not a valid \"OutgoingBody\" resource.');
+        }
+        
+        
+        var handle4 = e[symbolRscHandle];
+        if (!handle4) {
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt5) >>> 0;
+          captureTable5.set(rep, e);
+          handle4 = rscTableCreateOwn(handleTable5, rep);
+        }
+        
+        dataView(memory0).setInt32(((arg1 >>> 0)) + 4, handle4, true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant5.val;
+        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.body"][Instruction::Return]', {
+      funcName: '[method]outgoing-request.body',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline52.fnName = 'wasi:http/types@0.2.12#body';
+  
+  const _trampoline53 = function(arg0, arg1) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable5, handle1).rep;
+    var rsc0 = captureTable5.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(OutgoingBody.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-body.write"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'write',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet3 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.write(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -8759,9 +10802,10 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
-          captureTable2.set(rep, e);
-          handle4 = rscTableCreateOwn(handleTable2, rep);
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
+          captureTable3.set(rep, e);
+          handle4 = rscTableCreateOwn(handleTable3, rep);
         }
         
         dataView(memory0).setInt32(((arg1 >>> 0)) + 4, handle4, true);
@@ -8775,11 +10819,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-body.write"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-body.write"][Instruction::Return]', {
       funcName: '[method]outgoing-body.write',
       paramCount: 0,
       async: false,
@@ -8788,21 +10832,22 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline42.fnName = 'wasi:http/types@0.2.12#write';
+  _trampoline53.fnName = 'wasi:http/types@0.2.12#write';
   
-  const _trampoline43 = function(arg0, arg1) {
+  const _trampoline54 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable5[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable5.get(rep2);
+    var rep2 = rscTableGet(handleTable4, handle1).rep;
+    var rsc0 = captureTable4.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(IncomingBody.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-body.stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-body.stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8815,7 +10860,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'stream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -8852,7 +10897,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.stream()),
+        fn: () => _trackHostOperation(() => rsc0.stream(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -8887,9 +10932,10 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
-          captureTable3.set(rep, e);
-          handle4 = rscTableCreateOwn(handleTable3, rep);
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
+          captureTable2.set(rep, e);
+          handle4 = rscTableCreateOwn(handleTable2, rep);
         }
         
         dataView(memory0).setInt32(((arg1 >>> 0)) + 4, handle4, true);
@@ -8903,11 +10949,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-body.stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-body.stream"][Instruction::Return]', {
       funcName: '[method]incoming-body.stream',
       paramCount: 0,
       async: false,
@@ -8916,21 +10962,22 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline43.fnName = 'wasi:http/types@0.2.12#stream';
+  _trampoline54.fnName = 'wasi:http/types@0.2.12#stream';
   
-  const _trampoline44 = function(arg0, arg1) {
+  const _trampoline55 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable8[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable8.get(rep2);
+    var rep2 = rscTableGet(handleTable10, handle1).rep;
+    var rsc0 = captureTable10.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(FutureIncomingResponse.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.get"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.get"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -8943,7 +10990,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'get',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -8981,12 +11028,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.get()),
+        fn: () => _trackHostOperation(() => rsc0.get(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -9034,9 +11081,10 @@ let gen= (function* _initGenerator () {
               
               var handle3 = e[symbolRscHandle];
               if (!handle3) {
-                const rep = (e[symbolRscRep] ?? ++captureCnt9) >>> 0;
-                captureTable9.set(rep, e);
-                handle3 = rscTableCreateOwn(handleTable9, rep);
+                
+                const rep = (e[symbolRscRep] ?? ++captureCnt11) >>> 0;
+                captureTable11.set(rep, e);
+                handle3 = rscTableCreateOwn(handleTable11, rep);
               }
               
               dataView(memory0).setInt32(((arg1 >>> 0)) + 24, handle3, true);
@@ -9063,31 +11111,7 @@ let gen= (function* _initGenerator () {
                     const e = variant6;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr5= encodeRes.ptr;
                     var len5 = encodeRes.len;
                     
@@ -9171,31 +11195,7 @@ let gen= (function* _initGenerator () {
                     const e = variant11;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 36, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr10= encodeRes.ptr;
                     var len10 = encodeRes.len;
                     
@@ -9267,31 +11267,7 @@ let gen= (function* _initGenerator () {
                       const e = variant16;
                       dataView(memory0).setInt8(((arg1 >>> 0)) + 36, 1, true);
                       
-                      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                        const state = getOrCreateAsyncState(0);
-                        const previousMayLeave = state.mayLeave;
-                        const meta = _getGlobalCurrentThreadMeta(0);
-                        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                        const previousStorage = thread?.storage;
-                        if (thread) { thread.storage = [0, 0]; }
-                        state.mayLeave = false;
-                        const restore = () => {
-                          state.mayLeave = previousMayLeave;
-                          if (thread) { thread.storage = previousStorage; }
-                        };
-                        let result;
-                        try {
-                          result = realloc0(...args);
-                        } catch (err) {
-                          restore();
-                          throw err;
-                        }
-                        if (result && typeof result.then === 'function') {
-                          return Promise.resolve(result).finally(restore);
-                        }
-                        restore();
-                        return result;
-                      }), memory0);
+                      var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                       var ptr15= encodeRes.ptr;
                       var len15 = encodeRes.len;
                       
@@ -9333,31 +11309,7 @@ let gen= (function* _initGenerator () {
                     const e = variant22;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr21= encodeRes.ptr;
                     var len21 = encodeRes.len;
                     
@@ -9402,31 +11354,7 @@ let gen= (function* _initGenerator () {
                     const e = variant27;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr26= encodeRes.ptr;
                     var len26 = encodeRes.len;
                     
@@ -9480,31 +11408,7 @@ let gen= (function* _initGenerator () {
                     const e = variant33;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr32= encodeRes.ptr;
                     var len32 = encodeRes.len;
                     
@@ -9531,31 +11435,7 @@ let gen= (function* _initGenerator () {
                     const e = variant36;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr35= encodeRes.ptr;
                     var len35 = encodeRes.len;
                     
@@ -9574,31 +11454,7 @@ let gen= (function* _initGenerator () {
                     const e = variant38;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr37= encodeRes.ptr;
                     var len37 = encodeRes.len;
                     
@@ -9637,31 +11493,7 @@ let gen= (function* _initGenerator () {
                     const e = variant40;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr39= encodeRes.ptr;
                     var len39 = encodeRes.len;
                     
@@ -9678,7 +11510,7 @@ let gen= (function* _initGenerator () {
               break;
             }
             default: {
-              _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant42, valueType: typeof variant42});
+              DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant42, valueType: typeof variant42});
               throw new TypeError('invalid variant specified for result');
             }
           }
@@ -9692,12 +11524,12 @@ let gen= (function* _initGenerator () {
           break;
         }
         default: {
-          _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant43, valueType: typeof variant43});
+          DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant43, valueType: typeof variant43});
           throw new TypeError('invalid variant specified for result');
         }
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.get"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-incoming-response.get"][Instruction::Return]', {
       funcName: '[method]future-incoming-response.get',
       paramCount: 0,
       async: false,
@@ -9706,21 +11538,22 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline44.fnName = 'wasi:http/types@0.2.12#get';
+  _trampoline55.fnName = 'wasi:http/types@0.2.12#get';
   
-  const _trampoline45 = function(arg0, arg1) {
+  const _trampoline56 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable9[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable9.get(rep2);
+    var rep2 = rscTableGet(handleTable11, handle1).rep;
+    var rsc0 = captureTable11.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(IncomingResponse.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.consume"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.consume"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -9733,7 +11566,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'consume',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -9770,7 +11603,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.consume()),
+        fn: () => _trackHostOperation(() => rsc0.consume(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -9805,764 +11638,7 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt5) >>> 0;
-          captureTable5.set(rep, e);
-          handle4 = rscTableCreateOwn(handleTable5, rep);
-        }
-        
-        dataView(memory0).setInt32(((arg1 >>> 0)) + 4, handle4, true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant5.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.consume"][Instruction::Return]', {
-      funcName: '[method]incoming-response.consume',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline45.fnName = 'wasi:http/types@0.2.12#consume';
-  
-  const _trampoline46 = function(arg0, arg1, arg2, arg3) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutgoingRequest.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant4;
-    switch (arg1) {
-      case 0: {
-        variant4= {
-          tag: 'get',
-        };
-        break;
-      }
-      case 1: {
-        variant4= {
-          tag: 'head',
-        };
-        break;
-      }
-      case 2: {
-        variant4= {
-          tag: 'post',
-        };
-        break;
-      }
-      case 3: {
-        variant4= {
-          tag: 'put',
-        };
-        break;
-      }
-      case 4: {
-        variant4= {
-          tag: 'delete',
-        };
-        break;
-      }
-      case 5: {
-        variant4= {
-          tag: 'connect',
-        };
-        break;
-      }
-      case 6: {
-        variant4= {
-          tag: 'options',
-        };
-        break;
-      }
-      case 7: {
-        variant4= {
-          tag: 'trace',
-        };
-        break;
-      }
-      case 8: {
-        variant4= {
-          tag: 'patch',
-        };
-        break;
-      }
-      case 9: {
-        var ptr3 = (arg2 >>> 0) >>> 0;
-        var len3 = arg3 >>> 0;
-        
-        if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
-          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
-        }
-        
-        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-        variant4= {
-          tag: 'other',
-          val: result3
-        };
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for Method');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-method"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setMethod',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet5 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setMethod(variant4)),
-      })
-      ;
-      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
-      ? hostRet5
-      : { tag: 'ok', val: hostRet5};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    let variant6_0;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        variant6_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        variant6_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-method"][Instruction::Return]', {
-      funcName: '[method]outgoing-request.set-method',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant6_0]);
-    task.exit();
-    return variant6_0;
-  }
-  _trampoline46.fnName = 'wasi:http/types@0.2.12#setMethod';
-  
-  const _trampoline47 = function(arg0, arg1, arg2, arg3, arg4) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutgoingRequest.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant5;
-    switch (arg1) {
-      case 0: {
-        variant5 = undefined;
-        break;
-      }
-      case 1: {
-        let variant4;
-        switch (arg2) {
-          case 0: {
-            variant4= {
-              tag: 'HTTP',
-            };
-            break;
-          }
-          case 1: {
-            variant4= {
-              tag: 'HTTPS',
-            };
-            break;
-          }
-          case 2: {
-            var ptr3 = (arg3 >>> 0) >>> 0;
-            var len3 = arg4 >>> 0;
-            
-            if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
-              throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
-            }
-            
-            var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-            variant4= {
-              tag: 'other',
-              val: result3
-            };
-            break;
-          }
-          default: {
-            throw new TypeError('invalid variant discriminant for Scheme');
-          }
-        }
-        variant5 = variant4;
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-scheme"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setScheme',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet6 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setScheme(variant5)),
-      })
-      ;
-      ret = hostRet6 !== null && typeof hostRet6 === 'object' && (hostRet6.tag === 'ok' || hostRet6.tag === 'err')
-      ? hostRet6
-      : { tag: 'ok', val: hostRet6};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant7 = ret;
-    let variant7_0;
-    switch (variant7.tag) {
-      case 'ok': {
-        const e = variant7.val;
-        variant7_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant7.val;
-        variant7_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-scheme"][Instruction::Return]', {
-      funcName: '[method]outgoing-request.set-scheme',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant7_0]);
-    task.exit();
-    return variant7_0;
-  }
-  _trampoline47.fnName = 'wasi:http/types@0.2.12#setScheme';
-  
-  const _trampoline48 = function(arg0, arg1, arg2, arg3) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutgoingRequest.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant4;
-    switch (arg1) {
-      case 0: {
-        variant4 = undefined;
-        break;
-      }
-      case 1: {
-        var ptr3 = (arg2 >>> 0) >>> 0;
-        var len3 = arg3 >>> 0;
-        
-        if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
-          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
-        }
-        
-        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-        variant4 = result3;
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-authority"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setAuthority',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet5 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setAuthority(variant4)),
-      })
-      ;
-      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
-      ? hostRet5
-      : { tag: 'ok', val: hostRet5};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    let variant6_0;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        variant6_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        variant6_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-authority"][Instruction::Return]', {
-      funcName: '[method]outgoing-request.set-authority',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant6_0]);
-    task.exit();
-    return variant6_0;
-  }
-  _trampoline48.fnName = 'wasi:http/types@0.2.12#setAuthority';
-  
-  const _trampoline49 = function(arg0, arg1, arg2, arg3) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutgoingRequest.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    let variant4;
-    switch (arg1) {
-      case 0: {
-        variant4 = undefined;
-        break;
-      }
-      case 1: {
-        var ptr3 = (arg2 >>> 0) >>> 0;
-        var len3 = arg3 >>> 0;
-        
-        if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
-          throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
-        }
-        
-        var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
-        variant4 = result3;
-        break;
-      }
-      default: {
-        throw new TypeError('invalid variant discriminant for option');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-path-with-query"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'setPathWithQuery',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet5 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.setPathWithQuery(variant4)),
-      })
-      ;
-      ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
-      ? hostRet5
-      : { tag: 'ok', val: hostRet5};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    let variant6_0;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        variant6_0 = 0;
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        variant6_0 = 1;
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.set-path-with-query"][Instruction::Return]', {
-      funcName: '[method]outgoing-request.set-path-with-query',
-      paramCount: 1,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([variant6_0]);
-    task.exit();
-    return variant6_0;
-  }
-  _trampoline49.fnName = 'wasi:http/types@0.2.12#setPathWithQuery';
-  
-  const _trampoline50 = function(arg0, arg1) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutgoingRequest.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.body"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'body',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet3 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.body()),
-      })
-      ;
-      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
-      ? hostRet3
-      : { tag: 'ok', val: hostRet3};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant5 = ret;
-    switch (variant5.tag) {
-      case 'ok': {
-        const e = variant5.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
-        
-        if (!(e instanceof OutgoingBody)) {
-          throw new TypeError('Resource error: Not a valid \"OutgoingBody\" resource.');
-        }
-        
-        
-        var handle4 = e[symbolRscHandle];
-        if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt4) >>> 0;
           captureTable4.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable4, rep);
@@ -10579,12 +11655,12 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant5, valueType: typeof variant5});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]outgoing-request.body"][Instruction::Return]', {
-      funcName: '[method]outgoing-request.body',
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]incoming-response.consume"][Instruction::Return]', {
+      funcName: '[method]incoming-response.consume',
       paramCount: 0,
       async: false,
       postReturn: false
@@ -10592,21 +11668,22 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline50.fnName = 'wasi:http/types@0.2.12#body';
+  _trampoline56.fnName = 'wasi:http/types@0.2.12#consume';
   
-  const _trampoline51 = function(arg0, arg1) {
+  const _trampoline57 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable6[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable6, handle1).rep;
     var rsc0 = captureTable6.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(FutureTrailers.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.get"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.get"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -10619,7 +11696,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'get',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -10657,12 +11734,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.get()),
+        fn: () => _trackHostOperation(() => rsc0.get(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -10716,6 +11793,7 @@ let gen= (function* _initGenerator () {
                 
                 var handle3 = e[symbolRscHandle];
                 if (!handle3) {
+                  
                   const rep = (e[symbolRscRep] ?? ++captureCnt7) >>> 0;
                   captureTable7.set(rep, e);
                   handle3 = rscTableCreateOwn(handleTable7, rep);
@@ -10746,31 +11824,7 @@ let gen= (function* _initGenerator () {
                     const e = variant7;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr6= encodeRes.ptr;
                     var len6 = encodeRes.len;
                     
@@ -10854,31 +11908,7 @@ let gen= (function* _initGenerator () {
                     const e = variant12;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 36, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr11= encodeRes.ptr;
                     var len11 = encodeRes.len;
                     
@@ -10950,31 +11980,7 @@ let gen= (function* _initGenerator () {
                       const e = variant17;
                       dataView(memory0).setInt8(((arg1 >>> 0)) + 36, 1, true);
                       
-                      var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                        const state = getOrCreateAsyncState(0);
-                        const previousMayLeave = state.mayLeave;
-                        const meta = _getGlobalCurrentThreadMeta(0);
-                        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                        const previousStorage = thread?.storage;
-                        if (thread) { thread.storage = [0, 0]; }
-                        state.mayLeave = false;
-                        const restore = () => {
-                          state.mayLeave = previousMayLeave;
-                          if (thread) { thread.storage = previousStorage; }
-                        };
-                        let result;
-                        try {
-                          result = realloc0(...args);
-                        } catch (err) {
-                          restore();
-                          throw err;
-                        }
-                        if (result && typeof result.then === 'function') {
-                          return Promise.resolve(result).finally(restore);
-                        }
-                        restore();
-                        return result;
-                      }), memory0);
+                      var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                       var ptr16= encodeRes.ptr;
                       var len16 = encodeRes.len;
                       
@@ -11016,31 +12022,7 @@ let gen= (function* _initGenerator () {
                     const e = variant23;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr22= encodeRes.ptr;
                     var len22 = encodeRes.len;
                     
@@ -11085,31 +12067,7 @@ let gen= (function* _initGenerator () {
                     const e = variant28;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr27= encodeRes.ptr;
                     var len27 = encodeRes.len;
                     
@@ -11163,31 +12121,7 @@ let gen= (function* _initGenerator () {
                     const e = variant34;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr33= encodeRes.ptr;
                     var len33 = encodeRes.len;
                     
@@ -11214,31 +12148,7 @@ let gen= (function* _initGenerator () {
                     const e = variant37;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr36= encodeRes.ptr;
                     var len36 = encodeRes.len;
                     
@@ -11257,31 +12167,7 @@ let gen= (function* _initGenerator () {
                     const e = variant39;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr38= encodeRes.ptr;
                     var len38 = encodeRes.len;
                     
@@ -11320,31 +12206,7 @@ let gen= (function* _initGenerator () {
                     const e = variant41;
                     dataView(memory0).setInt8(((arg1 >>> 0)) + 32, 1, true);
                     
-                    var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                      const state = getOrCreateAsyncState(0);
-                      const previousMayLeave = state.mayLeave;
-                      const meta = _getGlobalCurrentThreadMeta(0);
-                      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                      const previousStorage = thread?.storage;
-                      if (thread) { thread.storage = [0, 0]; }
-                      state.mayLeave = false;
-                      const restore = () => {
-                        state.mayLeave = previousMayLeave;
-                        if (thread) { thread.storage = previousStorage; }
-                      };
-                      let result;
-                      try {
-                        result = realloc0(...args);
-                      } catch (err) {
-                        restore();
-                        throw err;
-                      }
-                      if (result && typeof result.then === 'function') {
-                        return Promise.resolve(result).finally(restore);
-                      }
-                      restore();
-                      return result;
-                    }), memory0);
+                    var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                     var ptr40= encodeRes.ptr;
                     var len40 = encodeRes.len;
                     
@@ -11361,7 +12223,7 @@ let gen= (function* _initGenerator () {
               break;
             }
             default: {
-              _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant43, valueType: typeof variant43});
+              DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant43, valueType: typeof variant43});
               throw new TypeError('invalid variant specified for result');
             }
           }
@@ -11375,12 +12237,12 @@ let gen= (function* _initGenerator () {
           break;
         }
         default: {
-          _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant44, valueType: typeof variant44});
+          DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant44, valueType: typeof variant44});
           throw new TypeError('invalid variant specified for result');
         }
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.get"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]future-trailers.get"][Instruction::Return]', {
       funcName: '[method]future-trailers.get',
       paramCount: 0,
       async: false,
@@ -11389,23 +12251,26 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline51.fnName = 'wasi:http/types@0.2.12#get';
+  _trampoline57.fnName = 'wasi:http/types@0.2.12#get';
   
-  const _trampoline52 = function(arg0, arg1, arg2, arg3) {
+  const _trampoline58 = function(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
+    var handle1Entry = rscTableGet(handleTable5, handle1); if (!handle1Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+    if (handle1Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
     
-    var rep2 = handleTable4[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable4.get(rep2);
+    var rep2 = handle1Entry.rep;
+    var rsc0 = captureTable5.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutgoingBody.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     else {
-      captureTable4.delete(rep2);
+      captureTable5.delete(rep2);
     }
-    rscTableRemove(handleTable4, handle1);
+    rscTableRemove(handleTable5, handle1);
     let variant6;
     switch (arg1) {
       case 0: {
@@ -11414,13 +12279,16 @@ let gen= (function* _initGenerator () {
       }
       case 1: {
         var handle4 = arg2;
+        var handle4Entry = rscTableGet(handleTable7, handle4); if (!handle4Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (handle4Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
         
-        var rep5 = handleTable7[(handle4 << 1) + 1] % T_OWN;
+        var rep5 = handle4Entry.rep;
         var rsc3 = captureTable7.get(rep5);
         if (!rsc3) {
           rsc3 = Object.create(Fields.prototype);
           Object.defineProperty(rsc3, symbolRscHandle, { writable: true, value: handle4});
           Object.defineProperty(rsc3, symbolRscRep, { writable: true, value: rep5});
+          
         }
         
         else {
@@ -11434,7 +12302,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for option');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[static]outgoing-body.finish"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[static]outgoing-body.finish"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -11447,7 +12315,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'OutgoingBody.finish',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -11484,7 +12352,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => OutgoingBody.finish(rsc0, variant6)),
+        fn: () => _trackHostOperation(() => OutgoingBody.finish(rsc0, variant6), 0),
       })
       ;
       ret = hostRet7 !== null && typeof hostRet7 === 'object' && (hostRet7.tag === 'ok' || hostRet7.tag === 'err')
@@ -11524,31 +12392,7 @@ let gen= (function* _initGenerator () {
               const e = variant10;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr9= encodeRes.ptr;
               var len9 = encodeRes.len;
               
@@ -11632,31 +12476,7 @@ let gen= (function* _initGenerator () {
               const e = variant15;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 20, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr14= encodeRes.ptr;
               var len14 = encodeRes.len;
               
@@ -11728,31 +12548,7 @@ let gen= (function* _initGenerator () {
                 const e = variant20;
                 dataView(memory0).setInt8(((arg3 >>> 0)) + 20, 1, true);
                 
-                var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                  const state = getOrCreateAsyncState(0);
-                  const previousMayLeave = state.mayLeave;
-                  const meta = _getGlobalCurrentThreadMeta(0);
-                  const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                  const previousStorage = thread?.storage;
-                  if (thread) { thread.storage = [0, 0]; }
-                  state.mayLeave = false;
-                  const restore = () => {
-                    state.mayLeave = previousMayLeave;
-                    if (thread) { thread.storage = previousStorage; }
-                  };
-                  let result;
-                  try {
-                    result = realloc0(...args);
-                  } catch (err) {
-                    restore();
-                    throw err;
-                  }
-                  if (result && typeof result.then === 'function') {
-                    return Promise.resolve(result).finally(restore);
-                  }
-                  restore();
-                  return result;
-                }), memory0);
+                var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                 var ptr19= encodeRes.ptr;
                 var len19 = encodeRes.len;
                 
@@ -11794,31 +12590,7 @@ let gen= (function* _initGenerator () {
               const e = variant26;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr25= encodeRes.ptr;
               var len25 = encodeRes.len;
               
@@ -11863,31 +12635,7 @@ let gen= (function* _initGenerator () {
               const e = variant31;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr30= encodeRes.ptr;
               var len30 = encodeRes.len;
               
@@ -11941,31 +12689,7 @@ let gen= (function* _initGenerator () {
               const e = variant37;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr36= encodeRes.ptr;
               var len36 = encodeRes.len;
               
@@ -11992,31 +12716,7 @@ let gen= (function* _initGenerator () {
               const e = variant40;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr39= encodeRes.ptr;
               var len39 = encodeRes.len;
               
@@ -12035,31 +12735,7 @@ let gen= (function* _initGenerator () {
               const e = variant42;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr41= encodeRes.ptr;
               var len41 = encodeRes.len;
               
@@ -12098,31 +12774,7 @@ let gen= (function* _initGenerator () {
               const e = variant44;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr43= encodeRes.ptr;
               var len43 = encodeRes.len;
               
@@ -12139,11 +12791,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant46, valueType: typeof variant46});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant46, valueType: typeof variant46});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[static]outgoing-body.finish"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[static]outgoing-body.finish"][Instruction::Return]', {
       funcName: '[static]outgoing-body.finish',
       paramCount: 0,
       async: false,
@@ -12152,34 +12804,36 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline52.fnName = 'wasi:http/types@0.2.12#OutgoingBody.finish';
+  _trampoline58.fnName = 'wasi:http/types@0.2.12#OutgoingBody.finish';
   
-  const _trampoline53 = function(arg0, arg1, arg2, arg3, arg4, arg5) {
+  const _trampoline59 = function(arg0, arg1, arg2, arg3, arg4, arg5) {
     var handle1 = arg0;
     
-    var rep2 = handleTable7[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable7, handle1).rep;
     var rsc0 = captureTable7.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Fields.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
     var ptr3 = (arg1 >>> 0) >>> 0;
     var len3 = arg2 >>> 0;
     
-    if (ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) {
+    var buffer3 = memory0.buffer;
+    if (ptr3 + len3 * 1 > buffer3.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr3, len3));
+    var result3 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer3, ptr3, len3));
     var ptr4 = (arg3 >>> 0) >>> 0;
     var len4 = arg4;
     if (ptr4 < 0 || len4 < 0 || len4 > 268435455 || ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
     if (ptr4 % 1 !== 0) throw new TypeError(`list pointer [${ptr4}] is not aligned to 1`);
-    var result4 = new Uint8Array(memory0.buffer.slice(ptr4, ptr4 + len4 * 1));
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.append"] [Instruction::CallInterface] (sync, @ enter)');
+    var result4 = new Uint8Array(memory0.buffer, ptr4, len4).slice();
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.append"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -12192,7 +12846,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'append',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -12229,7 +12883,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.append(result3, result4)),
+        fn: () => _trackHostOperation(() => rsc0.append(result3, result4), 0),
       })
       ;
       ret = hostRet5 !== null && typeof hostRet5 === 'object' && (hostRet5.tag === 'ok' || hostRet5.tag === 'err')
@@ -12284,11 +12938,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.append"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.append"][Instruction::Return]', {
       funcName: '[method]fields.append',
       paramCount: 0,
       async: false,
@@ -12297,21 +12951,22 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline53.fnName = 'wasi:http/types@0.2.12#append';
+  _trampoline59.fnName = 'wasi:http/types@0.2.12#append';
   
-  const _trampoline54 = function(arg0, arg1) {
+  const _trampoline60 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable7[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable7, handle1).rep;
     var rsc0 = captureTable7.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Fields.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.entries"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.entries"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -12324,7 +12979,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'entries',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -12362,12 +13017,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.entries()),
+        fn: () => _trackHostOperation(() => rsc0.entries(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -12393,68 +13048,19 @@ let gen= (function* _initGenerator () {
     curResourceBorrows = [];
     var vec6 = ret;
     var len6 = vec6.length;
-    var result6 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len6 * 16);
-    
-    result6>>>= 0;
-    if (result6 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result6 > memory0.buffer.byteLength || len6 > Math.floor((memory0.buffer.byteLength - result6) / 16)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var result6 = realloc0(0, 0, 4, len6 * 16);
+    result6 >>>= 0;
+    if (result6 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result6;
+      if (remaining < 0 || len6 > Math.floor(remaining / 16)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     if (result6 < 0 || len6 < 0 || len6 > 16777215 || result6 > memory0.buffer.byteLength || len6 > Math.floor((memory0.buffer.byteLength - result6) / 16)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec6.length; i++) {
+    for (let i = 0; i < len6; i++) {
       const e = vec6[i];
       const base = result6 + i * 16;var [tuple3_0, tuple3_1] = e;
       
-      var encodeRes = _utf8AllocateAndEncode(tuple3_0, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(tuple3_0, realloc0, memory0);
       var ptr4= encodeRes.ptr;
       var len4 = encodeRes.len;
       
@@ -12462,38 +13068,12 @@ let gen= (function* _initGenerator () {
       dataView(memory0).setUint32((base) + 0, ptr4, true);
       var val5 = tuple3_1;
       var len5 = Array.isArray(val5) ? val5.length : val5.byteLength;
-      var ptr5 = ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      })(0, 0, 1, len5 * 1);
-      
-      ptr5>>>= 0;
-      if (ptr5 % 1 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-      if (ptr5 > memory0.buffer.byteLength || len5 > Math.floor((memory0.buffer.byteLength - ptr5) / 1)) {
-        throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+      var ptr5 = realloc0(0, 0, 1, len5 * 1);
+      ptr5 >>>= 0;
+      {
+        const remaining = memory0.buffer.byteLength - ptr5;
+        if (remaining < 0 || len5 > remaining) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
       }
-      
       
       let valData5;
       const valLenBytes5 = len5 * 1;
@@ -12502,7 +13082,7 @@ let gen= (function* _initGenerator () {
         let offset = 0;
         const dv5 = new DataView(memory0.buffer);
         for (const v of val5) {
-          _requireValidNumericPrimitive.bind(null, 'u8')(v);
+          _requireValidNumericPrimitive('u8', v);
           dv5.setUint8(ptr5+ offset, v, true);
           offset += 1;
         }
@@ -12518,7 +13098,7 @@ let gen= (function* _initGenerator () {
     }
     dataView(memory0).setUint32(((arg1 >>> 0)) + 4, len6, true);
     dataView(memory0).setUint32(((arg1 >>> 0)) + 0, result6, true);
-    _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.entries"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/types@0.2.12", function="[method]fields.entries"][Instruction::Return]', {
       funcName: '[method]fields.entries',
       paramCount: 0,
       async: false,
@@ -12527,971 +13107,26 @@ let gen= (function* _initGenerator () {
     task.resolve([ret]);
     task.exit();
   }
-  _trampoline54.fnName = 'wasi:http/types@0.2.12#entries';
-  
-  const handleTable1 = [T_FLAG, 0];
-  handleTable1._createdReps = new Set();
-  handleTable1._componentIdx = 0;
-  
-  
-  const captureTable1= new Map();
-  let captureCnt1= 0;
-  
-  STORE_TRAP.resourceTables.push({ handles: handleTable1, captures: captureTable1 });
-  HANDLE_TABLES[1] = handleTable1;
-  
-  const _trampoline55 = function(arg0, arg1, arg2, arg3) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable2.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutputStream.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    var handle4 = arg1;
-    
-    var rep5 = handleTable3[(handle4 << 1) + 1] % T_OWN;
-    var rsc3 = captureTable3.get(rep5);
-    if (!rsc3) {
-      rsc3 = Object.create(InputStream.prototype);
-      Object.defineProperty(rsc3, symbolRscHandle, { writable: true, value: handle4});
-      Object.defineProperty(rsc3, symbolRscRep, { writable: true, value: rep5});
-    }
-    
-    curResourceBorrows.push(rsc3);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.splice"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'splice',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet6 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.splice(rsc3, BigInt.asUintN(64, BigInt(arg2)))),
-      })
-      ;
-      ret = hostRet6 !== null && typeof hostRet6 === 'object' && (hostRet6.tag === 'ok' || hostRet6.tag === 'err')
-      ? hostRet6
-      : { tag: 'ok', val: hostRet6};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant9 = ret;
-    switch (variant9.tag) {
-      case 'ok': {
-        const e = variant9.val;
-        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
-        dataView(memory0).setBigInt64(((arg3 >>> 0)) + 8, toUint64(e), true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant9.val;
-        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
-        var variant8 = e;
-        switch (variant8.tag) {
-          case 'last-operation-failed': {
-            const e = variant8.val;
-            dataView(memory0).setInt8(((arg3 >>> 0)) + 8, 0, true);
-            
-            if (!(e instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
-            }
-            
-            
-            var handle7 = e[symbolRscHandle];
-            if (!handle7) {
-              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, e);
-              handle7 = rscTableCreateOwn(handleTable1, rep);
-            }
-            
-            dataView(memory0).setInt32(((arg3 >>> 0)) + 12, handle7, true);
-            break;
-          }
-          case 'closed': {
-            dataView(memory0).setInt8(((arg3 >>> 0)) + 8, 1, true);
-            break;
-          }
-          default: {
-            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant8.tag)}\` (received \`${variant8}\`) specified for \`StreamError\``);
-          }
-        }
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant9, valueType: typeof variant9});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.splice"][Instruction::Return]', {
-      funcName: '[method]output-stream.splice',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline55.fnName = 'wasi:io/streams@0.2.12#splice';
-  
-  const _trampoline56 = function(arg0, arg1) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable2.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutputStream.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.check-write"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'checkWrite',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet3 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.checkWrite()),
-      })
-      ;
-      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
-      ? hostRet3
-      : { tag: 'ok', val: hostRet3};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
-        dataView(memory0).setBigInt64(((arg1 >>> 0)) + 8, toUint64(e), true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
-        var variant5 = e;
-        switch (variant5.tag) {
-          case 'last-operation-failed': {
-            const e = variant5.val;
-            dataView(memory0).setInt8(((arg1 >>> 0)) + 8, 0, true);
-            
-            if (!(e instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
-            }
-            
-            
-            var handle4 = e[symbolRscHandle];
-            if (!handle4) {
-              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, e);
-              handle4 = rscTableCreateOwn(handleTable1, rep);
-            }
-            
-            dataView(memory0).setInt32(((arg1 >>> 0)) + 12, handle4, true);
-            break;
-          }
-          case 'closed': {
-            dataView(memory0).setInt8(((arg1 >>> 0)) + 8, 1, true);
-            break;
-          }
-          default: {
-            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant5.tag)}\` (received \`${variant5}\`) specified for \`StreamError\``);
-          }
-        }
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.check-write"][Instruction::Return]', {
-      funcName: '[method]output-stream.check-write',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline56.fnName = 'wasi:io/streams@0.2.12#checkWrite';
-  
-  const _trampoline57 = function(arg0, arg1, arg2, arg3) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable2.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutputStream.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    var ptr3 = (arg1 >>> 0) >>> 0;
-    var len3 = arg2;
-    if (ptr3 < 0 || len3 < 0 || len3 > 268435455 || ptr3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - ptr3) / 1)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    if (ptr3 % 1 !== 0) throw new TypeError(`list pointer [${ptr3}] is not aligned to 1`);
-    var result3 = new Uint8Array(memory0.buffer.slice(ptr3, ptr3 + len3 * 1));
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.write"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'write',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet4 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.write(result3)),
-      })
-      ;
-      ret = hostRet4 !== null && typeof hostRet4 === 'object' && (hostRet4.tag === 'ok' || hostRet4.tag === 'err')
-      ? hostRet4
-      : { tag: 'ok', val: hostRet4};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant7 = ret;
-    switch (variant7.tag) {
-      case 'ok': {
-        const e = variant7.val;
-        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 0, true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant7.val;
-        dataView(memory0).setInt8(((arg3 >>> 0)) + 0, 1, true);
-        var variant6 = e;
-        switch (variant6.tag) {
-          case 'last-operation-failed': {
-            const e = variant6.val;
-            dataView(memory0).setInt8(((arg3 >>> 0)) + 4, 0, true);
-            
-            if (!(e instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
-            }
-            
-            
-            var handle5 = e[symbolRscHandle];
-            if (!handle5) {
-              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, e);
-              handle5 = rscTableCreateOwn(handleTable1, rep);
-            }
-            
-            dataView(memory0).setInt32(((arg3 >>> 0)) + 8, handle5, true);
-            break;
-          }
-          case 'closed': {
-            dataView(memory0).setInt8(((arg3 >>> 0)) + 4, 1, true);
-            break;
-          }
-          default: {
-            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant6.tag)}\` (received \`${variant6}\`) specified for \`StreamError\``);
-          }
-        }
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.write"][Instruction::Return]', {
-      funcName: '[method]output-stream.write',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline57.fnName = 'wasi:io/streams@0.2.12#write';
-  
-  const _trampoline58 = function(arg0, arg1, arg2) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable3[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable3.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(InputStream.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.read"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'read',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet3 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.read(BigInt.asUintN(64, BigInt(arg1)))),
-      })
-      ;
-      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
-      ? hostRet3
-      : { tag: 'ok', val: hostRet3};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant7 = ret;
-    switch (variant7.tag) {
-      case 'ok': {
-        const e = variant7.val;
-        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
-        var val4 = e;
-        var len4 = Array.isArray(val4) ? val4.length : val4.byteLength;
-        var ptr4 = ((...args) => {
-          const state = getOrCreateAsyncState(0);
-          const previousMayLeave = state.mayLeave;
-          const meta = _getGlobalCurrentThreadMeta(0);
-          const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-          const previousStorage = thread?.storage;
-          if (thread) { thread.storage = [0, 0]; }
-          state.mayLeave = false;
-          const restore = () => {
-            state.mayLeave = previousMayLeave;
-            if (thread) { thread.storage = previousStorage; }
-          };
-          let result;
-          try {
-            result = realloc0(...args);
-          } catch (err) {
-            restore();
-            throw err;
-          }
-          if (result && typeof result.then === 'function') {
-            return Promise.resolve(result).finally(restore);
-          }
-          restore();
-          return result;
-        })(0, 0, 1, len4 * 1);
-        
-        ptr4>>>= 0;
-        if (ptr4 % 1 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-        if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
-          throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
-        }
-        
-        
-        let valData4;
-        const valLenBytes4 = len4 * 1;
-        if (Array.isArray(val4)) {
-          // Regular array likely containing numbers, write values to memory
-          let offset = 0;
-          const dv4 = new DataView(memory0.buffer);
-          for (const v of val4) {
-            _requireValidNumericPrimitive.bind(null, 'u8')(v);
-            dv4.setUint8(ptr4+ offset, v, true);
-            offset += 1;
-          }
-        } else {
-          // TypedArray / ArrayBuffer-like, direct copy
-          valData4 = new Uint8Array(val4.buffer || val4, val4.byteOffset, valLenBytes4);
-          const out4 = new Uint8Array(memory0.buffer, ptr4, valLenBytes4);
-          out4.set(valData4);
-        }
-        
-        dataView(memory0).setUint32(((arg2 >>> 0)) + 8, len4, true);
-        dataView(memory0).setUint32(((arg2 >>> 0)) + 4, ptr4, true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant7.val;
-        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 1, true);
-        var variant6 = e;
-        switch (variant6.tag) {
-          case 'last-operation-failed': {
-            const e = variant6.val;
-            dataView(memory0).setInt8(((arg2 >>> 0)) + 4, 0, true);
-            
-            if (!(e instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
-            }
-            
-            
-            var handle5 = e[symbolRscHandle];
-            if (!handle5) {
-              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, e);
-              handle5 = rscTableCreateOwn(handleTable1, rep);
-            }
-            
-            dataView(memory0).setInt32(((arg2 >>> 0)) + 8, handle5, true);
-            break;
-          }
-          case 'closed': {
-            dataView(memory0).setInt8(((arg2 >>> 0)) + 4, 1, true);
-            break;
-          }
-          default: {
-            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant6.tag)}\` (received \`${variant6}\`) specified for \`StreamError\``);
-          }
-        }
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant7, valueType: typeof variant7});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]input-stream.read"][Instruction::Return]', {
-      funcName: '[method]input-stream.read',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline58.fnName = 'wasi:io/streams@0.2.12#read';
-  
-  const _trampoline59 = _maybeSyncGenerator(function*(arg0, arg1) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable2[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable2.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(OutputStream.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.blocking-flush"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'blockingFlush',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    
-    const started = task.enterHost();
-    if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-      });
-      // (the deadlock detector records why entry was given up on)
-      throw task.isErrored() ?? new Error("failed to enter task");
-    }
-    
-    let ret;
-    
-    try {
-      const hostRet3 = yield  _withGlobalCurrentThreadMetaAsync({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => {
-          const hostRet = rsc0.blockingFlush();
-          subtask?.setHostPendingResult(hostRet);
-          return hostRet;
-        }),
-      })
-      ;
-      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
-      ? hostRet3
-      : { tag: 'ok', val: hostRet3};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 0, true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg1 >>> 0)) + 0, 1, true);
-        var variant5 = e;
-        switch (variant5.tag) {
-          case 'last-operation-failed': {
-            const e = variant5.val;
-            dataView(memory0).setInt8(((arg1 >>> 0)) + 4, 0, true);
-            
-            if (!(e instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error\" resource.');
-            }
-            
-            
-            var handle4 = e[symbolRscHandle];
-            if (!handle4) {
-              const rep = (e[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, e);
-              handle4 = rscTableCreateOwn(handleTable1, rep);
-            }
-            
-            dataView(memory0).setInt32(((arg1 >>> 0)) + 8, handle4, true);
-            break;
-          }
-          case 'closed': {
-            dataView(memory0).setInt8(((arg1 >>> 0)) + 4, 1, true);
-            break;
-          }
-          default: {
-            throw new TypeError(`invalid variant tag value \`${JSON.stringify(variant5.tag)}\` (received \`${variant5}\`) specified for \`StreamError\``);
-          }
-        }
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:io/streams@0.2.12", function="[method]output-stream.blocking-flush"][Instruction::Return]', {
-      funcName: '[method]output-stream.blocking-flush',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  });
-  _trampoline59.fnName = 'wasi:io/streams@0.2.12#blockingFlush';
-  _trampoline59.manuallyAsync = true;
-  
-  const _trampoline60 = function(arg0, arg1) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable1[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable1.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(Error$1.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:io/error@0.2.12", function="[method]error.to-debug-string"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'toDebugString',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'none',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    
-    try {
-      ret = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.toDebugString()),
-      })
-      ;
-    } catch (err) {
-      
-      _debugLog('[Instruction::CallInterface] error during sync call', {
-        taskID: task.id(),
-        subtaskID: task.getParentSubtask()?.id(),
-        err,
-      });
-      getOrCreateAsyncState(0).markTrapped(err);
-      task.setErrored(err);
-      task.reject(err);
-      task.exit();
-      throw err;
-      
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    
-    var encodeRes = _utf8AllocateAndEncode(ret, ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    }), memory0);
-    var ptr3= encodeRes.ptr;
-    var len3 = encodeRes.len;
-    
-    dataView(memory0).setUint32(((arg1 >>> 0)) + 4, len3, true);
-    dataView(memory0).setUint32(((arg1 >>> 0)) + 0, ptr3, true);
-    _debugLog('[iface="wasi:io/error@0.2.12", function="[method]error.to-debug-string"][Instruction::Return]', {
-      funcName: '[method]error.to-debug-string',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline60.fnName = 'wasi:io/error@0.2.12#toDebugString';
+  _trampoline60.fnName = 'wasi:http/types@0.2.12#entries';
   
   const _trampoline61 = function(arg0, arg1, arg2, arg3) {
     var handle1 = arg0;
+    var handle1Entry = rscTableGet(handleTable8, handle1); if (!handle1Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+    if (handle1Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
     
-    var rep2 = handleTable10[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable10.get(rep2);
+    var rep2 = handle1Entry.rep;
+    var rsc0 = captureTable8.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(OutgoingRequest.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     else {
-      captureTable10.delete(rep2);
+      captureTable8.delete(rep2);
     }
-    rscTableRemove(handleTable10, handle1);
+    rscTableRemove(handleTable8, handle1);
     let variant6;
     switch (arg1) {
       case 0: {
@@ -13500,19 +13135,22 @@ let gen= (function* _initGenerator () {
       }
       case 1: {
         var handle4 = arg2;
+        var handle4Entry = rscTableGet(handleTable9, handle4); if (!handle4Entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (handle4Entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
         
-        var rep5 = handleTable11[(handle4 << 1) + 1] % T_OWN;
-        var rsc3 = captureTable11.get(rep5);
+        var rep5 = handle4Entry.rep;
+        var rsc3 = captureTable9.get(rep5);
         if (!rsc3) {
           rsc3 = Object.create(RequestOptions.prototype);
           Object.defineProperty(rsc3, symbolRscHandle, { writable: true, value: handle4});
           Object.defineProperty(rsc3, symbolRscRep, { writable: true, value: rep5});
+          
         }
         
         else {
-          captureTable11.delete(rep5);
+          captureTable9.delete(rep5);
         }
-        rscTableRemove(handleTable11, handle4);
+        rscTableRemove(handleTable9, handle4);
         variant6 = rsc3;
         break;
       }
@@ -13520,7 +13158,7 @@ let gen= (function* _initGenerator () {
         throw new TypeError('invalid variant discriminant for option');
       }
     }
-    _debugLog('[iface="wasi:http/outgoing-handler@0.2.12", function="handle"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:http/outgoing-handler@0.2.12", function="handle"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -13533,7 +13171,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'handle',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -13570,7 +13208,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => handle(rsc0, variant6)),
+        fn: () => _trackHostOperation(() => handle(rsc0, variant6), 0),
       })
       ;
       ret = hostRet7 !== null && typeof hostRet7 === 'object' && (hostRet7.tag === 'ok' || hostRet7.tag === 'err')
@@ -13595,9 +13233,10 @@ let gen= (function* _initGenerator () {
         
         var handle8 = e[symbolRscHandle];
         if (!handle8) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt8) >>> 0;
-          captureTable8.set(rep, e);
-          handle8 = rscTableCreateOwn(handleTable8, rep);
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt10) >>> 0;
+          captureTable10.set(rep, e);
+          handle8 = rscTableCreateOwn(handleTable10, rep);
         }
         
         dataView(memory0).setInt32(((arg3 >>> 0)) + 8, handle8, true);
@@ -13624,31 +13263,7 @@ let gen= (function* _initGenerator () {
               const e = variant11;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr10= encodeRes.ptr;
               var len10 = encodeRes.len;
               
@@ -13732,31 +13347,7 @@ let gen= (function* _initGenerator () {
               const e = variant16;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 20, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr15= encodeRes.ptr;
               var len15 = encodeRes.len;
               
@@ -13828,31 +13419,7 @@ let gen= (function* _initGenerator () {
                 const e = variant21;
                 dataView(memory0).setInt8(((arg3 >>> 0)) + 20, 1, true);
                 
-                var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                  const state = getOrCreateAsyncState(0);
-                  const previousMayLeave = state.mayLeave;
-                  const meta = _getGlobalCurrentThreadMeta(0);
-                  const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                  const previousStorage = thread?.storage;
-                  if (thread) { thread.storage = [0, 0]; }
-                  state.mayLeave = false;
-                  const restore = () => {
-                    state.mayLeave = previousMayLeave;
-                    if (thread) { thread.storage = previousStorage; }
-                  };
-                  let result;
-                  try {
-                    result = realloc0(...args);
-                  } catch (err) {
-                    restore();
-                    throw err;
-                  }
-                  if (result && typeof result.then === 'function') {
-                    return Promise.resolve(result).finally(restore);
-                  }
-                  restore();
-                  return result;
-                }), memory0);
+                var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
                 var ptr20= encodeRes.ptr;
                 var len20 = encodeRes.len;
                 
@@ -13894,31 +13461,7 @@ let gen= (function* _initGenerator () {
               const e = variant27;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr26= encodeRes.ptr;
               var len26 = encodeRes.len;
               
@@ -13963,31 +13506,7 @@ let gen= (function* _initGenerator () {
               const e = variant32;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr31= encodeRes.ptr;
               var len31 = encodeRes.len;
               
@@ -14041,31 +13560,7 @@ let gen= (function* _initGenerator () {
               const e = variant38;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr37= encodeRes.ptr;
               var len37 = encodeRes.len;
               
@@ -14092,31 +13587,7 @@ let gen= (function* _initGenerator () {
               const e = variant41;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr40= encodeRes.ptr;
               var len40 = encodeRes.len;
               
@@ -14135,31 +13606,7 @@ let gen= (function* _initGenerator () {
               const e = variant43;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr42= encodeRes.ptr;
               var len42 = encodeRes.len;
               
@@ -14198,31 +13645,7 @@ let gen= (function* _initGenerator () {
               const e = variant45;
               dataView(memory0).setInt8(((arg3 >>> 0)) + 16, 1, true);
               
-              var encodeRes = _utf8AllocateAndEncode(e, ((...args) => {
-                const state = getOrCreateAsyncState(0);
-                const previousMayLeave = state.mayLeave;
-                const meta = _getGlobalCurrentThreadMeta(0);
-                const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-                const previousStorage = thread?.storage;
-                if (thread) { thread.storage = [0, 0]; }
-                state.mayLeave = false;
-                const restore = () => {
-                  state.mayLeave = previousMayLeave;
-                  if (thread) { thread.storage = previousStorage; }
-                };
-                let result;
-                try {
-                  result = realloc0(...args);
-                } catch (err) {
-                  restore();
-                  throw err;
-                }
-                if (result && typeof result.then === 'function') {
-                  return Promise.resolve(result).finally(restore);
-                }
-                restore();
-                return result;
-              }), memory0);
+              var encodeRes = _utf8AllocateAndEncode(e, realloc0, memory0);
               var ptr44= encodeRes.ptr;
               var len44 = encodeRes.len;
               
@@ -14239,11 +13662,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant47, valueType: typeof variant47});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant47, valueType: typeof variant47});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:http/outgoing-handler@0.2.12", function="handle"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:http/outgoing-handler@0.2.12", function="handle"][Instruction::Return]', {
       funcName: 'handle',
       paramCount: 0,
       async: false,
@@ -14264,18 +13687,19 @@ let gen= (function* _initGenerator () {
       const base = base3 + i * 4;
       var handle1 = dataView(memory0).getInt32((base) + 0, true);
       
-      var rep2 = handleTable0[(handle1 << 1) + 1] % T_OWN;
+      var rep2 = rscTableGet(handleTable0, handle1).rep;
       var rsc0 = captureTable0.get(rep2);
       if (!rsc0) {
         rsc0 = Object.create(Pollable.prototype);
         Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
         Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+        
       }
       
       curResourceBorrows.push(rsc0);
       result3.push(rsc0);
     }
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="poll"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="poll"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14288,7 +13712,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'poll',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -14320,7 +13744,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -14340,12 +13764,12 @@ let gen= (function* _initGenerator () {
           const hostRet = poll(result3);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during async call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during async call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -14371,38 +13795,13 @@ let gen= (function* _initGenerator () {
     curResourceBorrows = [];
     var val4 = ret;
     var len4 = val4.length;
-    var ptr4 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len4 * 4);
-    
-    ptr4>>>= 0;
-    if (ptr4 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 4)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var ptr4 = realloc0(0, 0, 4, len4 * 4);
+    ptr4 >>>= 0;
+    if (ptr4 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - ptr4;
+      if (remaining < 0 || len4 > Math.floor(remaining / 4)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     
     let valData4;
     const valLenBytes4 = len4 * 4;
@@ -14411,7 +13810,7 @@ let gen= (function* _initGenerator () {
       let offset = 0;
       const dv4 = new DataView(memory0.buffer);
       for (const v of val4) {
-        _requireValidNumericPrimitive.bind(null, 'u32')(v);
+        _requireValidNumericPrimitive('u32', v);
         dv4.setUint32(ptr4+ offset, v, true);
         offset += 4;
       }
@@ -14424,7 +13823,7 @@ let gen= (function* _initGenerator () {
     
     dataView(memory0).setUint32(((arg2 >>> 0)) + 4, len4, true);
     dataView(memory0).setUint32(((arg2 >>> 0)) + 0, ptr4, true);
-    _debugLog('[iface="wasi:io/poll@0.2.12", function="poll"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:io/poll@0.2.12", function="poll"][Instruction::Return]', {
       funcName: 'poll',
       paramCount: 0,
       async: false,
@@ -14435,13 +13834,14 @@ let gen= (function* _initGenerator () {
   });
   _trampoline62.fnName = 'wasi:io/poll@0.2.12#poll';
   _trampoline62.manuallyAsync = true;
-  
   const handleTable14 = [T_FLAG, 0];
   handleTable14._createdReps = new Set();
   handleTable14._componentIdx = 0;
+  handleTable14._resourceKind = 'host-defined resource';
+  handleTable14._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable14._resourcePeers.push(handleTable14);
   
-  
-  const captureTable14= new Map();
+  const captureTable14 = new Map();
   let captureCnt14= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable14, captures: captureTable14 });
@@ -14450,16 +13850,17 @@ let gen= (function* _initGenerator () {
   const _trampoline63 = function(arg0, arg1, arg2) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.read-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.read-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -14472,7 +13873,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'readViaStream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -14509,7 +13910,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.readViaStream(BigInt.asUintN(64, BigInt(arg1)))),
+        fn: () => _trackHostOperation(() => rsc0.readViaStream(BigInt.asUintN(64, BigInt(arg1))), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -14544,6 +13945,297 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
+          captureTable2.set(rep, e);
+          handle4 = rscTableCreateOwn(handleTable2, rep);
+        }
+        
+        dataView(memory0).setInt32(((arg2 >>> 0)) + 4, handle4, true);
+        
+        break;
+      }
+      case 'err': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 1, true);
+        var val5 = e;
+        let enum5;
+        switch (val5) {
+          case "access": {
+            enum5 = 0;
+            break;
+          }
+          case "would-block": {
+            enum5 = 1;
+            break;
+          }
+          case "already": {
+            enum5 = 2;
+            break;
+          }
+          case "bad-descriptor": {
+            enum5 = 3;
+            break;
+          }
+          case "busy": {
+            enum5 = 4;
+            break;
+          }
+          case "deadlock": {
+            enum5 = 5;
+            break;
+          }
+          case "quota": {
+            enum5 = 6;
+            break;
+          }
+          case "exist": {
+            enum5 = 7;
+            break;
+          }
+          case "file-too-large": {
+            enum5 = 8;
+            break;
+          }
+          case "illegal-byte-sequence": {
+            enum5 = 9;
+            break;
+          }
+          case "in-progress": {
+            enum5 = 10;
+            break;
+          }
+          case "interrupted": {
+            enum5 = 11;
+            break;
+          }
+          case "invalid": {
+            enum5 = 12;
+            break;
+          }
+          case "io": {
+            enum5 = 13;
+            break;
+          }
+          case "is-directory": {
+            enum5 = 14;
+            break;
+          }
+          case "loop": {
+            enum5 = 15;
+            break;
+          }
+          case "too-many-links": {
+            enum5 = 16;
+            break;
+          }
+          case "message-size": {
+            enum5 = 17;
+            break;
+          }
+          case "name-too-long": {
+            enum5 = 18;
+            break;
+          }
+          case "no-device": {
+            enum5 = 19;
+            break;
+          }
+          case "no-entry": {
+            enum5 = 20;
+            break;
+          }
+          case "no-lock": {
+            enum5 = 21;
+            break;
+          }
+          case "insufficient-memory": {
+            enum5 = 22;
+            break;
+          }
+          case "insufficient-space": {
+            enum5 = 23;
+            break;
+          }
+          case "not-directory": {
+            enum5 = 24;
+            break;
+          }
+          case "not-empty": {
+            enum5 = 25;
+            break;
+          }
+          case "not-recoverable": {
+            enum5 = 26;
+            break;
+          }
+          case "unsupported": {
+            enum5 = 27;
+            break;
+          }
+          case "no-tty": {
+            enum5 = 28;
+            break;
+          }
+          case "no-such-device": {
+            enum5 = 29;
+            break;
+          }
+          case "overflow": {
+            enum5 = 30;
+            break;
+          }
+          case "not-permitted": {
+            enum5 = 31;
+            break;
+          }
+          case "pipe": {
+            enum5 = 32;
+            break;
+          }
+          case "read-only": {
+            enum5 = 33;
+            break;
+          }
+          case "invalid-seek": {
+            enum5 = 34;
+            break;
+          }
+          case "text-file-busy": {
+            enum5 = 35;
+            break;
+          }
+          case "cross-device": {
+            enum5 = 36;
+            break;
+          }
+          default: {
+            if ((e) instanceof Error) {
+              console.error(e);
+            }
+            
+            throw new TypeError(`"${val5}" is not one of the cases of error-code`);
+          }
+        }
+        dataView(memory0).setInt8(((arg2 >>> 0)) + 4, enum5, true);
+        
+        break;
+      }
+      default: {
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        throw new TypeError('invalid variant specified for result');
+      }
+    }
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.read-via-stream"][Instruction::Return]', {
+      funcName: '[method]descriptor.read-via-stream',
+      paramCount: 0,
+      async: false,
+      postReturn: false
+    });
+    task.resolve([ret]);
+    task.exit();
+  }
+  _trampoline63.fnName = 'wasi:filesystem/types@0.2.12#readViaStream';
+  
+  const _trampoline64 = function(arg0, arg1, arg2) {
+    var handle1 = arg0;
+    
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
+    var rsc0 = captureTable14.get(rep2);
+    if (!rsc0) {
+      rsc0 = Object.create(Descriptor.prototype);
+      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
+      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
+    }
+    
+    curResourceBorrows.push(rsc0);
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.write-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    const hostProvided = true;
+    
+    let parentTask;
+    let task;
+    let threadID;
+    let subtask;
+    
+    const createTask = () => {
+      ({ task, threadID } = createNewCurrentImplicitThread({
+        componentIdx: -1,
+        isAsync: false,
+        entryFnName: 'writeViaStream',
+        
+        callbackFnName: null,
+        errHandling: 'result-catch-handler',
+        callingWasmExport: false,
+      }));
+    };
+    
+    taskCreation: {
+      parentTask = getCurrentTask(
+      0,
+      _getGlobalCurrentThreadMeta(0)?.taskID,
+      )?.task;
+      
+      if (!parentTask) {
+        createTask();
+        break taskCreation;
+      }
+      
+      createTask();
+      
+      if (hostProvided) {
+        subtask = parentTask.getLatestSubtask();
+        if (!subtask) {
+          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
+        }
+        task.setParentSubtask(subtask);
+      }
+    }
+    
+    const started = task.enterSync();
+    let ret;
+    
+    try {
+      const hostRet3 = _withGlobalCurrentThreadMeta({
+        componentIdx: task.componentIdx(),
+        taskID: task.id(),
+        threadID,
+        fn: () => _trackHostOperation(() => rsc0.writeViaStream(BigInt.asUintN(64, BigInt(arg1))), 0),
+      })
+      ;
+      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
+      ? hostRet3
+      : { tag: 'ok', val: hostRet3};
+    } catch (e) {
+      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
+      ret = { tag: 'err', val: getErrorPayload(e) };
+    }
+    
+    getOrCreateAsyncState(0).throwIfInterrupted();
+    for (const entry of curResourceBorrows) {
+      const rsc = entry.rsc ?? entry;
+      if (entry.drop) {
+        if (rsc[symbolRscHandle]) {
+          entry.drop(rsc[symbolRscHandle]);
+        }
+      }
+      rsc[symbolRscHandle] = undefined;
+    }
+    curResourceBorrows = [];
+    var variant6 = ret;
+    switch (variant6.tag) {
+      case 'ok': {
+        const e = variant6.val;
+        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
+        
+        if (!(e instanceof OutputStream)) {
+          throw new TypeError('Resource error: Not a valid \"OutputStream\" resource.');
+        }
+        
+        
+        var handle4 = e[symbolRscHandle];
+        if (!handle4) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
           captureTable3.set(rep, e);
           handle4 = rscTableCreateOwn(handleTable3, rep);
@@ -14720,299 +14412,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.read-via-stream"][Instruction::Return]', {
-      funcName: '[method]descriptor.read-via-stream',
-      paramCount: 0,
-      async: false,
-      postReturn: false
-    });
-    task.resolve([ret]);
-    task.exit();
-  }
-  _trampoline63.fnName = 'wasi:filesystem/types@0.2.12#readViaStream';
-  
-  const _trampoline64 = function(arg0, arg1, arg2) {
-    var handle1 = arg0;
-    
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
-    var rsc0 = captureTable14.get(rep2);
-    if (!rsc0) {
-      rsc0 = Object.create(Descriptor.prototype);
-      Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
-      Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
-    }
-    
-    curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.write-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
-    const hostProvided = true;
-    
-    let parentTask;
-    let task;
-    let threadID;
-    let subtask;
-    
-    const createTask = () => {
-      ({ task, threadID } = createNewCurrentImplicitThread({
-        componentIdx: -1,
-        isAsync: false,
-        entryFnName: 'writeViaStream',
-        getCallbackFn: () => null,
-        callbackFnName: null,
-        errHandling: 'result-catch-handler',
-        callingWasmExport: false,
-      }));
-    };
-    
-    taskCreation: {
-      parentTask = getCurrentTask(
-      0,
-      _getGlobalCurrentThreadMeta(0)?.taskID,
-      )?.task;
-      
-      if (!parentTask) {
-        createTask();
-        break taskCreation;
-      }
-      
-      createTask();
-      
-      if (hostProvided) {
-        subtask = parentTask.getLatestSubtask();
-        if (!subtask) {
-          throw new Error(`Missing subtask (in parent task [${parentTask.id()}]) for host import, has the import been lowered? (ensure asyncImports are set properly)`);
-        }
-        task.setParentSubtask(subtask);
-      }
-    }
-    
-    const started = task.enterSync();
-    let ret;
-    
-    try {
-      const hostRet3 = _withGlobalCurrentThreadMeta({
-        componentIdx: task.componentIdx(),
-        taskID: task.id(),
-        threadID,
-        fn: () => _trackHostOperation(() => rsc0.writeViaStream(BigInt.asUintN(64, BigInt(arg1)))),
-      })
-      ;
-      ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
-      ? hostRet3
-      : { tag: 'ok', val: hostRet3};
-    } catch (e) {
-      if (getOrCreateAsyncState(0).markTrapped(e)) { throw e; }
-      ret = { tag: 'err', val: getErrorPayload(e) };
-    }
-    
-    getOrCreateAsyncState(0).throwIfInterrupted();
-    for (const entry of curResourceBorrows) {
-      const rsc = entry.rsc ?? entry;
-      if (entry.drop) {
-        if (rsc[symbolRscHandle]) {
-          entry.drop(rsc[symbolRscHandle]);
-        }
-      }
-      rsc[symbolRscHandle] = undefined;
-    }
-    curResourceBorrows = [];
-    var variant6 = ret;
-    switch (variant6.tag) {
-      case 'ok': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 0, true);
-        
-        if (!(e instanceof OutputStream)) {
-          throw new TypeError('Resource error: Not a valid \"OutputStream\" resource.');
-        }
-        
-        
-        var handle4 = e[symbolRscHandle];
-        if (!handle4) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
-          captureTable2.set(rep, e);
-          handle4 = rscTableCreateOwn(handleTable2, rep);
-        }
-        
-        dataView(memory0).setInt32(((arg2 >>> 0)) + 4, handle4, true);
-        
-        break;
-      }
-      case 'err': {
-        const e = variant6.val;
-        dataView(memory0).setInt8(((arg2 >>> 0)) + 0, 1, true);
-        var val5 = e;
-        let enum5;
-        switch (val5) {
-          case "access": {
-            enum5 = 0;
-            break;
-          }
-          case "would-block": {
-            enum5 = 1;
-            break;
-          }
-          case "already": {
-            enum5 = 2;
-            break;
-          }
-          case "bad-descriptor": {
-            enum5 = 3;
-            break;
-          }
-          case "busy": {
-            enum5 = 4;
-            break;
-          }
-          case "deadlock": {
-            enum5 = 5;
-            break;
-          }
-          case "quota": {
-            enum5 = 6;
-            break;
-          }
-          case "exist": {
-            enum5 = 7;
-            break;
-          }
-          case "file-too-large": {
-            enum5 = 8;
-            break;
-          }
-          case "illegal-byte-sequence": {
-            enum5 = 9;
-            break;
-          }
-          case "in-progress": {
-            enum5 = 10;
-            break;
-          }
-          case "interrupted": {
-            enum5 = 11;
-            break;
-          }
-          case "invalid": {
-            enum5 = 12;
-            break;
-          }
-          case "io": {
-            enum5 = 13;
-            break;
-          }
-          case "is-directory": {
-            enum5 = 14;
-            break;
-          }
-          case "loop": {
-            enum5 = 15;
-            break;
-          }
-          case "too-many-links": {
-            enum5 = 16;
-            break;
-          }
-          case "message-size": {
-            enum5 = 17;
-            break;
-          }
-          case "name-too-long": {
-            enum5 = 18;
-            break;
-          }
-          case "no-device": {
-            enum5 = 19;
-            break;
-          }
-          case "no-entry": {
-            enum5 = 20;
-            break;
-          }
-          case "no-lock": {
-            enum5 = 21;
-            break;
-          }
-          case "insufficient-memory": {
-            enum5 = 22;
-            break;
-          }
-          case "insufficient-space": {
-            enum5 = 23;
-            break;
-          }
-          case "not-directory": {
-            enum5 = 24;
-            break;
-          }
-          case "not-empty": {
-            enum5 = 25;
-            break;
-          }
-          case "not-recoverable": {
-            enum5 = 26;
-            break;
-          }
-          case "unsupported": {
-            enum5 = 27;
-            break;
-          }
-          case "no-tty": {
-            enum5 = 28;
-            break;
-          }
-          case "no-such-device": {
-            enum5 = 29;
-            break;
-          }
-          case "overflow": {
-            enum5 = 30;
-            break;
-          }
-          case "not-permitted": {
-            enum5 = 31;
-            break;
-          }
-          case "pipe": {
-            enum5 = 32;
-            break;
-          }
-          case "read-only": {
-            enum5 = 33;
-            break;
-          }
-          case "invalid-seek": {
-            enum5 = 34;
-            break;
-          }
-          case "text-file-busy": {
-            enum5 = 35;
-            break;
-          }
-          case "cross-device": {
-            enum5 = 36;
-            break;
-          }
-          default: {
-            if ((e) instanceof Error) {
-              console.error(e);
-            }
-            
-            throw new TypeError(`"${val5}" is not one of the cases of error-code`);
-          }
-        }
-        dataView(memory0).setInt8(((arg2 >>> 0)) + 4, enum5, true);
-        
-        break;
-      }
-      default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
-        throw new TypeError('invalid variant specified for result');
-      }
-    }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.write-via-stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.write-via-stream"][Instruction::Return]', {
       funcName: '[method]descriptor.write-via-stream',
       paramCount: 0,
       async: false,
@@ -15026,16 +14430,17 @@ let gen= (function* _initGenerator () {
   const _trampoline65 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.append-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.append-via-stream"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15048,7 +14453,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'appendViaStream',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15080,7 +14485,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15099,7 +14504,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.appendViaStream();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15134,9 +14539,10 @@ let gen= (function* _initGenerator () {
         
         var handle4 = e[symbolRscHandle];
         if (!handle4) {
-          const rep = (e[symbolRscRep] ?? ++captureCnt2) >>> 0;
-          captureTable2.set(rep, e);
-          handle4 = rscTableCreateOwn(handleTable2, rep);
+          
+          const rep = (e[symbolRscRep] ?? ++captureCnt3) >>> 0;
+          captureTable3.set(rep, e);
+          handle4 = rscTableCreateOwn(handleTable3, rep);
         }
         
         dataView(memory0).setInt32(((arg1 >>> 0)) + 4, handle4, true);
@@ -15310,11 +14716,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.append-via-stream"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.append-via-stream"][Instruction::Return]', {
       funcName: '[method]descriptor.append-via-stream',
       paramCount: 0,
       async: false,
@@ -15329,16 +14735,17 @@ let gen= (function* _initGenerator () {
   const _trampoline66 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.get-flags"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.get-flags"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15351,7 +14758,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getFlags',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15388,7 +14795,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.getFlags()),
+        fn: () => _trackHostOperation(() => rsc0.getFlags(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15592,11 +14999,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.get-flags"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.get-flags"][Instruction::Return]', {
       funcName: '[method]descriptor.get-flags',
       paramCount: 0,
       async: false,
@@ -15610,16 +15017,17 @@ let gen= (function* _initGenerator () {
   const _trampoline67 = _maybeSyncGenerator(function*(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.stat"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.stat"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -15632,7 +15040,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'stat',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -15664,7 +15072,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -15683,7 +15091,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.stat();
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -15957,11 +15365,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant13, valueType: typeof variant13});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.stat"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.stat"][Instruction::Return]', {
       funcName: '[method]descriptor.stat',
       paramCount: 0,
       async: false,
@@ -15976,41 +15384,34 @@ let gen= (function* _initGenerator () {
   const _trampoline68 = _maybeSyncGenerator(function*(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    if ((arg1 & 4294967294) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags3 = {
       symlinkFollow: Boolean(arg1 & 1),
     };
     var ptr4 = (arg2 >>> 0) >>> 0;
     var len4 = arg3 >>> 0;
     
-    if (ptr4 > memory0.buffer.byteLength || len4 > Math.floor((memory0.buffer.byteLength - ptr4) / 1)) {
+    var buffer4 = memory0.buffer;
+    if (ptr4 + len4 * 1 > buffer4.byteLength) {
       throw new WebAssemblyRuntimeError('string pointer/length out of bounds of memory');
     }
     
-    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(memory0.buffer, ptr4, len4));
-    if ((arg4 & 4294967280) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
+    var result4 = _decodeUtf8(TEXT_DECODER_UTF8, new Uint8Array(buffer4, ptr4, len4));
     var flags5 = {
       create: Boolean(arg4 & 1),
       directory: Boolean(arg4 & 2),
       exclusive: Boolean(arg4 & 4),
       truncate: Boolean(arg4 & 8),
     };
-    if ((arg5 & 4294967232) !== 0) {
-      throw new TypeError('flags have extraneous bits set');
-    }
     var flags6 = {
       read: Boolean(arg5 & 1),
       write: Boolean(arg5 & 2),
@@ -16019,7 +15420,7 @@ let gen= (function* _initGenerator () {
       requestedWriteSync: Boolean(arg5 & 16),
       mutateDirectory: Boolean(arg5 & 32),
     };
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.open-at"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.open-at"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16032,7 +15433,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'openAt',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -16064,7 +15465,7 @@ let gen= (function* _initGenerator () {
     
     const started = task.enterHost();
     if (!started) {
-      _debugLog('[Instruction::CallInterface] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::CallInterface] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
       });
@@ -16083,7 +15484,7 @@ let gen= (function* _initGenerator () {
           const hostRet = rsc0.openAt(flags3, result4, flags5, flags6);
           subtask?.setHostPendingResult(hostRet);
           return hostRet;
-        }),
+        }, 0),
       })
       ;
       ret = hostRet7 !== null && typeof hostRet7 === 'object' && (hostRet7.tag === 'ok' || hostRet7.tag === 'err')
@@ -16118,6 +15519,7 @@ let gen= (function* _initGenerator () {
         
         var handle8 = e[symbolRscHandle];
         if (!handle8) {
+          
           const rep = (e[symbolRscRep] ?? ++captureCnt14) >>> 0;
           captureTable14.set(rep, e);
           handle8 = rscTableCreateOwn(handleTable14, rep);
@@ -16294,11 +15696,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant10, valueType: typeof variant10});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.open-at"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.open-at"][Instruction::Return]', {
       funcName: '[method]descriptor.open-at',
       paramCount: 0,
       async: false,
@@ -16313,16 +15715,17 @@ let gen= (function* _initGenerator () {
   const _trampoline69 = function(arg0, arg1) {
     var handle1 = arg0;
     
-    var rep2 = handleTable14[(handle1 << 1) + 1] % T_OWN;
+    var rep2 = rscTableGet(handleTable14, handle1).rep;
     var rsc0 = captureTable14.get(rep2);
     if (!rsc0) {
       rsc0 = Object.create(Descriptor.prototype);
       Object.defineProperty(rsc0, symbolRscHandle, { writable: true, value: handle1});
       Object.defineProperty(rsc0, symbolRscRep, { writable: true, value: rep2});
+      
     }
     
     curResourceBorrows.push(rsc0);
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.metadata-hash"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.metadata-hash"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16335,7 +15738,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'metadataHash',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'result-catch-handler',
         callingWasmExport: false,
@@ -16372,7 +15775,7 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => rsc0.metadataHash()),
+        fn: () => _trackHostOperation(() => rsc0.metadataHash(), 0),
       })
       ;
       ret = hostRet3 !== null && typeof hostRet3 === 'object' && (hostRet3.tag === 'ok' || hostRet3.tag === 'err')
@@ -16572,11 +15975,11 @@ let gen= (function* _initGenerator () {
         break;
       }
       default: {
-        _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
+        DEBUG: _debugLog("ERROR: invalid value (expected result as object with 'tag' member)", { value: variant6, valueType: typeof variant6});
         throw new TypeError('invalid variant specified for result');
       }
     }
-    _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.metadata-hash"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/types@0.2.12", function="[method]descriptor.metadata-hash"][Instruction::Return]', {
       funcName: '[method]descriptor.metadata-hash',
       paramCount: 0,
       async: false,
@@ -16586,20 +15989,21 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline69.fnName = 'wasi:filesystem/types@0.2.12#metadataHash';
-  
   const handleTable12 = [T_FLAG, 0];
   handleTable12._createdReps = new Set();
   handleTable12._componentIdx = 0;
+  handleTable12._resourceKind = 'host-defined resource';
+  handleTable12._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable12._resourcePeers.push(handleTable12);
   
-  
-  const captureTable12= new Map();
+  const captureTable12 = new Map();
   let captureCnt12= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable12, captures: captureTable12 });
   HANDLE_TABLES[12] = handleTable12;
   
   const _trampoline70 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stdin@0.2.12", function="get-terminal-stdin"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdin@0.2.12", function="get-terminal-stdin"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16612,7 +16016,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStdin',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16650,12 +16054,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStdin()),
+        fn: () => _trackHostOperation(() => getTerminalStdin(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16683,6 +16087,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt12) >>> 0;
         captureTable12.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable12, rep);
@@ -16690,7 +16095,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stdin@0.2.12", function="get-terminal-stdin"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdin@0.2.12", function="get-terminal-stdin"][Instruction::Return]', {
       funcName: 'get-terminal-stdin',
       paramCount: 0,
       async: false,
@@ -16700,20 +16105,21 @@ let gen= (function* _initGenerator () {
     task.exit();
   }
   _trampoline70.fnName = 'wasi:cli/terminal-stdin@0.2.12#getTerminalStdin';
-  
   const handleTable13 = [T_FLAG, 0];
   handleTable13._createdReps = new Set();
   handleTable13._componentIdx = 0;
+  handleTable13._resourceKind = 'host-defined resource';
+  handleTable13._resourcePeers = handleTable0._resourcePeers ??= [handleTable0];
+  handleTable13._resourcePeers.push(handleTable13);
   
-  
-  const captureTable13= new Map();
+  const captureTable13 = new Map();
   let captureCnt13= 0;
   
   STORE_TRAP.resourceTables.push({ handles: handleTable13, captures: captureTable13 });
   HANDLE_TABLES[13] = handleTable13;
   
   const _trampoline71 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stdout@0.2.12", function="get-terminal-stdout"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdout@0.2.12", function="get-terminal-stdout"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16726,7 +16132,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStdout',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16764,12 +16170,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStdout()),
+        fn: () => _trackHostOperation(() => getTerminalStdout(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16797,6 +16203,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt13) >>> 0;
         captureTable13.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable13, rep);
@@ -16804,7 +16211,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stdout@0.2.12", function="get-terminal-stdout"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stdout@0.2.12", function="get-terminal-stdout"][Instruction::Return]', {
       funcName: 'get-terminal-stdout',
       paramCount: 0,
       async: false,
@@ -16816,7 +16223,7 @@ let gen= (function* _initGenerator () {
   _trampoline71.fnName = 'wasi:cli/terminal-stdout@0.2.12#getTerminalStdout';
   
   const _trampoline72 = function(arg0) {
-    _debugLog('[iface="wasi:cli/terminal-stderr@0.2.12", function="get-terminal-stderr"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stderr@0.2.12", function="get-terminal-stderr"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16829,7 +16236,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getTerminalStderr',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16867,12 +16274,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getTerminalStderr()),
+        fn: () => _trackHostOperation(() => getTerminalStderr(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16900,6 +16307,7 @@ let gen= (function* _initGenerator () {
       
       var handle0 = e[symbolRscHandle];
       if (!handle0) {
+        
         const rep = (e[symbolRscRep] ?? ++captureCnt13) >>> 0;
         captureTable13.set(rep, e);
         handle0 = rscTableCreateOwn(handleTable13, rep);
@@ -16907,7 +16315,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32(((arg0 >>> 0)) + 4, handle0, true);
     }
-    _debugLog('[iface="wasi:cli/terminal-stderr@0.2.12", function="get-terminal-stderr"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:cli/terminal-stderr@0.2.12", function="get-terminal-stderr"][Instruction::Return]', {
       funcName: 'get-terminal-stderr',
       paramCount: 0,
       async: false,
@@ -16919,7 +16327,7 @@ let gen= (function* _initGenerator () {
   _trampoline72.fnName = 'wasi:cli/terminal-stderr@0.2.12#getTerminalStderr';
   
   const _trampoline73 = function(arg0) {
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.12", function="now"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.12", function="now"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -16932,7 +16340,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'now$1',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -16970,12 +16378,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => now$1()),
+        fn: () => _trackHostOperation(() => now$1(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -16992,7 +16400,7 @@ let gen= (function* _initGenerator () {
     var {seconds: v0_0, nanoseconds: v0_1 } = ret;
     dataView(memory0).setBigInt64(((arg0 >>> 0)) + 0, toUint64(v0_0), true);
     dataView(memory0).setInt32(((arg0 >>> 0)) + 8, toUint32(v0_1), true);
-    _debugLog('[iface="wasi:clocks/wall-clock@0.2.12", function="now"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:clocks/wall-clock@0.2.12", function="now"][Instruction::Return]', {
       funcName: 'now',
       paramCount: 0,
       async: false,
@@ -17004,7 +16412,7 @@ let gen= (function* _initGenerator () {
   _trampoline73.fnName = 'wasi:clocks/wall-clock@0.2.12#now$1';
   
   const _trampoline74 = function(arg0) {
-    _debugLog('[iface="wasi:filesystem/preopens@0.2.12", function="get-directories"] [Instruction::CallInterface] (sync, @ enter)');
+    DEBUG: _debugLog('[iface="wasi:filesystem/preopens@0.2.12", function="get-directories"] [Instruction::CallInterface] (sync, @ enter)');
     const hostProvided = true;
     
     let parentTask;
@@ -17017,7 +16425,7 @@ let gen= (function* _initGenerator () {
         componentIdx: -1,
         isAsync: false,
         entryFnName: 'getDirectories',
-        getCallbackFn: () => null,
+        
         callbackFnName: null,
         errHandling: 'none',
         callingWasmExport: false,
@@ -17055,12 +16463,12 @@ let gen= (function* _initGenerator () {
         componentIdx: task.componentIdx(),
         taskID: task.id(),
         threadID,
-        fn: () => _trackHostOperation(() => getDirectories()),
+        fn: () => _trackHostOperation(() => getDirectories(), 0),
       })
       ;
     } catch (err) {
       
-      _debugLog('[Instruction::CallInterface] error during sync call', {
+      DEBUG: _debugLog('[Instruction::CallInterface] error during sync call', {
         taskID: task.id(),
         subtaskID: task.getParentSubtask()?.id(),
         err,
@@ -17076,40 +16484,15 @@ let gen= (function* _initGenerator () {
     getOrCreateAsyncState(0).throwIfInterrupted();
     var vec3 = ret;
     var len3 = vec3.length;
-    var result3 = ((...args) => {
-      const state = getOrCreateAsyncState(0);
-      const previousMayLeave = state.mayLeave;
-      const meta = _getGlobalCurrentThreadMeta(0);
-      const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-      const previousStorage = thread?.storage;
-      if (thread) { thread.storage = [0, 0]; }
-      state.mayLeave = false;
-      const restore = () => {
-        state.mayLeave = previousMayLeave;
-        if (thread) { thread.storage = previousStorage; }
-      };
-      let result;
-      try {
-        result = realloc0(...args);
-      } catch (err) {
-        restore();
-        throw err;
-      }
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).finally(restore);
-      }
-      restore();
-      return result;
-    })(0, 0, 4, len3 * 12);
-    
-    result3>>>= 0;
-    if (result3 % 4 !== 0) { throw new WebAssemblyRuntimeError('realloc return: result not aligned'); }
-    if (result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 12)) {
-      throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
+    var result3 = realloc0(0, 0, 4, len3 * 12);
+    result3 >>>= 0;
+    if (result3 % 4 !== 0) throw new WebAssemblyRuntimeError('realloc return: result not aligned');
+    {
+      const remaining = memory0.buffer.byteLength - result3;
+      if (remaining < 0 || len3 > Math.floor(remaining / 12)) throw new WebAssemblyRuntimeError('realloc return: beyond end of memory');
     }
-    
     if (result3 < 0 || len3 < 0 || len3 > 22369621 || result3 > memory0.buffer.byteLength || len3 > Math.floor((memory0.buffer.byteLength - result3) / 12)) throw new WebAssemblyRuntimeError('wasm trap: out of bounds memory access');
-    for (let i = 0; i < vec3.length; i++) {
+    for (let i = 0; i < len3; i++) {
       const e = vec3[i];
       const base = result3 + i * 12;var [tuple0_0, tuple0_1] = e;
       
@@ -17120,6 +16503,7 @@ let gen= (function* _initGenerator () {
       
       var handle1 = tuple0_0[symbolRscHandle];
       if (!handle1) {
+        
         const rep = (tuple0_0[symbolRscRep] ?? ++captureCnt14) >>> 0;
         captureTable14.set(rep, tuple0_0);
         handle1 = rscTableCreateOwn(handleTable14, rep);
@@ -17127,31 +16511,7 @@ let gen= (function* _initGenerator () {
       
       dataView(memory0).setInt32((base) + 0, handle1, true);
       
-      var encodeRes = _utf8AllocateAndEncode(tuple0_1, ((...args) => {
-        const state = getOrCreateAsyncState(0);
-        const previousMayLeave = state.mayLeave;
-        const meta = _getGlobalCurrentThreadMeta(0);
-        const thread = meta && getCurrentThread(meta.componentIdx, meta.threadID, meta.taskID)?.thread;
-        const previousStorage = thread?.storage;
-        if (thread) { thread.storage = [0, 0]; }
-        state.mayLeave = false;
-        const restore = () => {
-          state.mayLeave = previousMayLeave;
-          if (thread) { thread.storage = previousStorage; }
-        };
-        let result;
-        try {
-          result = realloc0(...args);
-        } catch (err) {
-          restore();
-          throw err;
-        }
-        if (result && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(restore);
-        }
-        restore();
-        return result;
-      }), memory0);
+      var encodeRes = _utf8AllocateAndEncode(tuple0_1, realloc0, memory0);
       var ptr2= encodeRes.ptr;
       var len2 = encodeRes.len;
       
@@ -17160,7 +16520,7 @@ let gen= (function* _initGenerator () {
     }
     dataView(memory0).setUint32(((arg0 >>> 0)) + 4, len3, true);
     dataView(memory0).setUint32(((arg0 >>> 0)) + 0, result3, true);
-    _debugLog('[iface="wasi:filesystem/preopens@0.2.12", function="get-directories"][Instruction::Return]', {
+    DEBUG: _debugLog('[iface="wasi:filesystem/preopens@0.2.12", function="get-directories"][Instruction::Return]', {
       funcName: 'get-directories',
       paramCount: 0,
       async: false,
@@ -17178,25 +16538,28 @@ let gen= (function* _initGenerator () {
     const hostProvided = false;
     getOrCreateAsyncState(0).throwIfTrapped();
     
-    const { task, threadID } = createNewCurrentImplicitThread({
+    // The implicit thread is indexed once the task enters.
+    const { task } = createNewCurrentImplicitThread({
       componentIdx: 0,
       isAsync: false,
       isManualAsync: true,
       preserveFutureResult: false,
       entryFnName: 'run0212Run',
-      getCallbackFn: () => null,
+      
       callbackFnName: null,
       errHandling: 'throw-result-err',
       callingWasmExport: true,
+      stringEncoding: 'utf8',
+      indexOnEntry: true,
     });
+    
     task.setCalleeIsAsync(false);
     task.setFuncTypeIsAsync(false);
     task.setReturnResultTypeIdx(29);
     
-    
     const started = await task.enter();
     if (!started) {
-      _debugLog('[Instruction::AsyncTaskReturn] failed to enter task', {
+      DEBUG: _debugLog('[Instruction::AsyncTaskReturn] failed to enter task', {
         taskID: task.id(),
         subtaskID: task.currentSubtask()?.id(),
       });
@@ -17214,13 +16577,9 @@ let gen= (function* _initGenerator () {
       throw err;
     }
     
+    const threadID = task.defaultThread().id();
     CURRENT_TASK_MAY_BLOCK.value = task.mayBlock() ? 1 : 0;
-    
-    if (null!== null) {
-      task.setReturnMemoryIdx(null);
-      task.setReturnMemory((() => null)());
-    }
-    
+    task.setLiftMemory((() => null)() ?? null);
     
     return await _withGlobalCurrentThreadMetaAsync({
       taskID: task.id(),
@@ -17229,7 +16588,7 @@ let gen= (function* _initGenerator () {
       fn: async () => {
         try {
           
-          _debugLog('[iface="wasi:cli/run@0.2.12", function="run"][Instruction::CallWasm] enter', {
+          DEBUG: _debugLog('[iface="wasi:cli/run@0.2.12", function="run"][Instruction::CallWasm] enter', {
             funcName: 'run',
             paramCount: 0,
             async: false,
@@ -17247,10 +16606,13 @@ let gen= (function* _initGenerator () {
             });
           } catch (err) {
             
-            _debugLog('[Instruction::CallWasm] error during async call', {
+            DEBUG: _debugLog('[Instruction::CallWasm] error during async call', {
               taskID: task.id(),
               err,
             });
+            if (typeof WebAssembly.Exception === 'function' && err instanceof WebAssembly.Exception) {
+              err = new WebAssemblyRuntimeError("wasm trap: uncaught exception propagated out of component", { cause: err });
+            }
             getOrCreateAsyncState(0).markTrapped(err);
             task.setErrored(err);
             task.reject(err);
@@ -17258,7 +16620,7 @@ let gen= (function* _initGenerator () {
             return task.completionPromise();
             
           }
-          task.endFirstSlice();
+          task.endInitialInvocation();
           
           let variant0;
           switch (ret) {
@@ -17280,7 +16642,7 @@ let gen= (function* _initGenerator () {
               throw new TypeError('invalid variant discriminant for expected');
             }
           }
-          _debugLog('[iface="wasi:cli/run@0.2.12", function="run"][Instruction::Return]', {
+          DEBUG: _debugLog('[iface="wasi:cli/run@0.2.12", function="run"][Instruction::Return]', {
             funcName: 'run',
             paramCount: 1,
             async: false,
@@ -17311,21 +16673,19 @@ let gen= (function* _initGenerator () {
   function trampoline0(handle) {
     const handleEntry = rscTableRemove(handleTable2, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable2.get(handleEntry.rep);
       if (rsc) {
         captureTable2.delete(handleEntry.rep);
         STORE_TRAP.disposed.add(rsc);
         if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (OutputStream[symbolCabiDispose]) {
-        OutputStream[symbolCabiDispose](handleEntry.rep);
+      } else if (InputStream[symbolCabiDispose]) {
+        InputStream[symbolCabiDispose](handleEntry.rep);
       }
     }
   }
   function trampoline1(handle) {
     const handleEntry = rscTableRemove(handleTable1, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable1.get(handleEntry.rep);
       if (rsc) {
         captureTable1.delete(handleEntry.rep);
@@ -17336,27 +16696,425 @@ let gen= (function* _initGenerator () {
       }
     }
   }
-  let trampoline2 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 2,
+  function trampoline2(handle) {
+    const handleEntry = rscTableRemove(handleTable4, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable4.get(handleEntry.rep);
+      if (rsc) {
+        captureTable4.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (IncomingBody[symbolCabiDispose]) {
+        IncomingBody[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  function trampoline3(handle) {
+    const handleEntry = rscTableRemove(handleTable5, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable5.get(handleEntry.rep);
+      if (rsc) {
+        captureTable5.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (OutgoingBody[symbolCabiDispose]) {
+        OutgoingBody[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  function trampoline4(handle) {
+    const handleEntry = rscTableRemove(handleTable6, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable6.get(handleEntry.rep);
+      if (rsc) {
+        captureTable6.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (FutureTrailers[symbolCabiDispose]) {
+        FutureTrailers[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  function trampoline5(handle) {
+    const handleEntry = rscTableRemove(handleTable3, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable3.get(handleEntry.rep);
+      if (rsc) {
+        captureTable3.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (OutputStream[symbolCabiDispose]) {
+        OutputStream[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  let trampoline6 = _trampoline6.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 6,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline2.manuallyAsync,
+    isManualAsync: _trampoline6.manuallyAsync,
+    paramLiftFns: [_liftFlatU64],
+    resultLowerFns: [_lowerFlatOwn({
+      componentIdx: 0,
+      tableIdx: 0,
+      lowerFn: 
+      function lowerImportedOwnedHost_Pollable(obj) {
+        if (!(obj instanceof Pollable)) {
+          throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
+        }
+        let handle = obj[symbolRscHandle];
+        if (!handle) {
+          const rep = (obj[symbolRscRep] ?? ++captureCnt0) >>> 0;
+          captureTable0.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable0, rep);
+        }
+        return handle;
+      }
+      ,
+    })],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline6,
+  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 6,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline6.manuallyAsync,
+    paramLiftFns: [_liftFlatU64],
+    resultLowerFns: [_lowerFlatOwn({
+      componentIdx: 0,
+      tableIdx: 0,
+      lowerFn: 
+      function lowerImportedOwnedHost_Pollable(obj) {
+        if (!(obj instanceof Pollable)) {
+          throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
+        }
+        let handle = obj[symbolRscHandle];
+        if (!handle) {
+          const rep = (obj[symbolRscRep] ?? ++captureCnt0) >>> 0;
+          captureTable0.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable0, rep);
+        }
+        return handle;
+      }
+      ,
+    })],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline6,
+  });
+  let trampoline7 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 7,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline7.manuallyAsync,
+    paramLiftFns: [],
+    resultLowerFns: [_lowerFlatU64],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline7,
+  });
+  let trampoline8 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 8,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline8.manuallyAsync,
     paramLiftFns: [_liftFlatOwn({
       componentIdx: 0,
-      tableIdx: 5,
+      tableIdx: 7,
+      classNameFn: () => Fields,
+      createResourceFn: 
+      (handle) => {
+        const entry = rscTableGet(handleTable7, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+        const rep = entry.rep;
+        let resourceObj = captureTable7.get(rep);
+        if (!resourceObj) {
+          resourceObj = Object.create(Fields.prototype);
+          Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
+          Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
+        } else {
+          captureTable7.delete(rep);
+        }
+        rscTableRemove(handleTable7, handle);
+        return resourceObj;
+      }
+      ,
+    })
+    ],
+    resultLowerFns: [_lowerFlatOwn({
+      componentIdx: 0,
+      tableIdx: 8,
+      lowerFn: 
+      function lowerImportedOwnedHost_OutgoingRequest(obj) {
+        if (!(obj instanceof OutgoingRequest)) {
+          throw new TypeError('Resource error: Not a valid \"OutgoingRequest\" resource.');
+        }
+        let handle = obj[symbolRscHandle];
+        if (!handle) {
+          const rep = (obj[symbolRscRep] ?? ++captureCnt8) >>> 0;
+          captureTable8.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable8, rep);
+        }
+        return handle;
+      }
+      ,
+    })],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline8,
+  });
+  function trampoline9(handle) {
+    const handleEntry = rscTableRemove(handleTable7, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable7.get(handleEntry.rep);
+      if (rsc) {
+        captureTable7.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (Fields[symbolCabiDispose]) {
+        Fields[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  function trampoline10(handle) {
+    const handleEntry = rscTableRemove(handleTable8, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable8.get(handleEntry.rep);
+      if (rsc) {
+        captureTable8.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (OutgoingRequest[symbolCabiDispose]) {
+        OutgoingRequest[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  let trampoline11 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 11,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline11.manuallyAsync,
+    paramLiftFns: [],
+    resultLowerFns: [_lowerFlatOwn({
+      componentIdx: 0,
+      tableIdx: 9,
+      lowerFn: 
+      function lowerImportedOwnedHost_RequestOptions(obj) {
+        if (!(obj instanceof RequestOptions)) {
+          throw new TypeError('Resource error: Not a valid \"RequestOptions\" resource.');
+        }
+        let handle = obj[symbolRscHandle];
+        if (!handle) {
+          const rep = (obj[symbolRscRep] ?? ++captureCnt9) >>> 0;
+          captureTable9.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable9, rep);
+        }
+        return handle;
+      }
+      ,
+    })],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline11,
+  });
+  let trampoline12 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 12,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline12.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 9),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 2,
+      variantPayloadFlatTypes: ['i64'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline12,
+  });
+  let trampoline13 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 13,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline13.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 9),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 2,
+      variantPayloadFlatTypes: ['i64'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline13,
+  });
+  let trampoline14 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 14,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline14.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 9),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 2,
+      variantPayloadFlatTypes: ['i64'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
+    importFn: _trampoline14,
+  });
+  function trampoline15(handle) {
+    const handleEntry = rscTableRemove(handleTable9, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable9.get(handleEntry.rep);
+      if (rsc) {
+        captureTable9.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (RequestOptions[symbolCabiDispose]) {
+        RequestOptions[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  let trampoline16 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 16,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline16.manuallyAsync,
+    paramLiftFns: [_liftFlatOwn({
+      componentIdx: 0,
+      tableIdx: 4,
       classNameFn: () => IncomingBody,
       createResourceFn: 
       (handle) => {
-        const rep = handleTable5[(handle << 1) + 1] % T_OWN;
-        let resourceObj = captureTable5.get(rep);
+        const entry = rscTableGet(handleTable4, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+        const rep = entry.rep;
+        let resourceObj = captureTable4.get(rep);
         if (!resourceObj) {
           resourceObj = Object.create(IncomingBody.prototype);
           Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
           Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
         } else {
-          captureTable5.delete(rep);
+          captureTable4.delete(rep);
         }
-        rscTableRemove(handleTable5, handle);
+        rscTableRemove(handleTable4, handle);
         return resourceObj;
       }
       ,
@@ -17389,27 +17147,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
-    importFn: _trampoline2,
+    importFn: _trampoline16,
   });
-  function trampoline3(handle) {
-    const handleEntry = rscTableRemove(handleTable5, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable5.get(handleEntry.rep);
-      if (rsc) {
-        captureTable5.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (IncomingBody[symbolCabiDispose]) {
-        IncomingBody[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  let trampoline4 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 4,
+  let trampoline17 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 17,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline4.manuallyAsync,
+    isManualAsync: _trampoline17.manuallyAsync,
     paramLiftFns: [_liftFlatBorrow.bind(null, 6)],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
@@ -17438,56 +17182,14 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
-    importFn: _trampoline4,
+    importFn: _trampoline17,
   });
-  function trampoline5(handle) {
-    const handleEntry = rscTableRemove(handleTable7, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable7.get(handleEntry.rep);
-      if (rsc) {
-        captureTable7.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (Fields[symbolCabiDispose]) {
-        Fields[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  function trampoline6(handle) {
-    const handleEntry = rscTableRemove(handleTable4, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable4.get(handleEntry.rep);
-      if (rsc) {
-        captureTable4.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (OutgoingBody[symbolCabiDispose]) {
-        OutgoingBody[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  function trampoline7(handle) {
-    const handleEntry = rscTableRemove(handleTable6, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable6.get(handleEntry.rep);
-      if (rsc) {
-        captureTable6.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (FutureTrailers[symbolCabiDispose]) {
-        FutureTrailers[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  let trampoline8 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 8,
+  let trampoline18 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 18,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline8.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 8)],
+    isManualAsync: _trampoline18.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 10)],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
       tableIdx: 0,
@@ -17515,15 +17217,14 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
-    importFn: _trampoline8,
+    importFn: _trampoline18,
   });
-  function trampoline9(handle) {
-    const handleEntry = rscTableRemove(handleTable8, handle);
+  function trampoline19(handle) {
+    const handleEntry = rscTableRemove(handleTable10, handle);
     if (handleEntry.own) {
-      
-      const rsc = captureTable8.get(handleEntry.rep);
+      const rsc = captureTable10.get(handleEntry.rep);
       if (rsc) {
-        captureTable8.delete(handleEntry.rep);
+        captureTable10.delete(handleEntry.rep);
         STORE_TRAP.disposed.add(rsc);
         if (rsc[symbolDispose]) rsc[symbolDispose]();
       } else if (FutureIncomingResponse[symbolCabiDispose]) {
@@ -17531,12 +17232,12 @@ let gen= (function* _initGenerator () {
       }
     }
   }
-  let trampoline10 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 10,
+  let trampoline20 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 20,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline10.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 9)],
+    isManualAsync: _trampoline20.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 11)],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
       tableIdx: 7,
@@ -17564,327 +17265,6 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
-    importFn: _trampoline10,
-  });
-  let trampoline11 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 11,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline11.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 9)],
-    resultLowerFns: [_lowerFlatU16],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline11,
-  });
-  function trampoline12(handle) {
-    const handleEntry = rscTableRemove(handleTable9, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable9.get(handleEntry.rep);
-      if (rsc) {
-        captureTable9.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (IncomingResponse[symbolCabiDispose]) {
-        IncomingResponse[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  function trampoline13(handle) {
-    const handleEntry = rscTableRemove(handleTable3, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable3.get(handleEntry.rep);
-      if (rsc) {
-        captureTable3.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (InputStream[symbolCabiDispose]) {
-        InputStream[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  let trampoline14 = _trampoline14.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 14,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline14.manuallyAsync,
-    paramLiftFns: [_liftFlatU64],
-    resultLowerFns: [_lowerFlatOwn({
-      componentIdx: 0,
-      tableIdx: 0,
-      lowerFn: 
-      function lowerImportedOwnedHost_Pollable(obj) {
-        if (!(obj instanceof Pollable)) {
-          throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
-        }
-        let handle = obj[symbolRscHandle];
-        if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt0) >>> 0;
-          captureTable0.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable0, rep);
-        }
-        return handle;
-      }
-      ,
-    })],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline14,
-  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 14,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline14.manuallyAsync,
-    paramLiftFns: [_liftFlatU64],
-    resultLowerFns: [_lowerFlatOwn({
-      componentIdx: 0,
-      tableIdx: 0,
-      lowerFn: 
-      function lowerImportedOwnedHost_Pollable(obj) {
-        if (!(obj instanceof Pollable)) {
-          throw new TypeError('Resource error: Not a valid \"Pollable\" resource.');
-        }
-        let handle = obj[symbolRscHandle];
-        if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt0) >>> 0;
-          captureTable0.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable0, rep);
-        }
-        return handle;
-      }
-      ,
-    })],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline14,
-  });
-  let trampoline15 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 15,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline15.manuallyAsync,
-    paramLiftFns: [],
-    resultLowerFns: [_lowerFlatU64],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline15,
-  });
-  let trampoline16 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 16,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline16.manuallyAsync,
-    paramLiftFns: [_liftFlatOwn({
-      componentIdx: 0,
-      tableIdx: 7,
-      classNameFn: () => Fields,
-      createResourceFn: 
-      (handle) => {
-        const rep = handleTable7[(handle << 1) + 1] % T_OWN;
-        let resourceObj = captureTable7.get(rep);
-        if (!resourceObj) {
-          resourceObj = Object.create(Fields.prototype);
-          Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
-          Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
-        } else {
-          captureTable7.delete(rep);
-        }
-        rscTableRemove(handleTable7, handle);
-        return resourceObj;
-      }
-      ,
-    })
-    ],
-    resultLowerFns: [_lowerFlatOwn({
-      componentIdx: 0,
-      tableIdx: 10,
-      lowerFn: 
-      function lowerImportedOwnedHost_OutgoingRequest(obj) {
-        if (!(obj instanceof OutgoingRequest)) {
-          throw new TypeError('Resource error: Not a valid \"OutgoingRequest\" resource.');
-        }
-        let handle = obj[symbolRscHandle];
-        if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt10) >>> 0;
-          captureTable10.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable10, rep);
-        }
-        return handle;
-      }
-      ,
-    })],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline16,
-  });
-  function trampoline17(handle) {
-    const handleEntry = rscTableRemove(handleTable10, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable10.get(handleEntry.rep);
-      if (rsc) {
-        captureTable10.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (OutgoingRequest[symbolCabiDispose]) {
-        OutgoingRequest[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  let trampoline18 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 18,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline18.manuallyAsync,
-    paramLiftFns: [],
-    resultLowerFns: [_lowerFlatOwn({
-      componentIdx: 0,
-      tableIdx: 11,
-      lowerFn: 
-      function lowerImportedOwnedHost_RequestOptions(obj) {
-        if (!(obj instanceof RequestOptions)) {
-          throw new TypeError('Resource error: Not a valid \"RequestOptions\" resource.');
-        }
-        let handle = obj[symbolRscHandle];
-        if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt11) >>> 0;
-          captureTable11.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable11, rep);
-        }
-        return handle;
-      }
-      ,
-    })],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline18,
-  });
-  let trampoline19 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 19,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline19.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 11),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 2,
-      variantPayloadFlatTypes: ['i64'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline19,
-  });
-  let trampoline20 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 20,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline20.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 11),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 2,
-      variantPayloadFlatTypes: ['i64'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
     importFn: _trampoline20,
   });
   let trampoline21 = _lowerImportBackwardsCompat.bind(null, {
@@ -17892,32 +17272,8 @@ let gen= (function* _initGenerator () {
     componentIdx: 0,
     isAsync: false,
     isManualAsync: _trampoline21.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 11),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatU64, 8, 8, 1, ['i64'] ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 2,
-      variantPayloadFlatTypes: ['i64'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
+    paramLiftFns: [_liftFlatBorrow.bind(null, 11)],
+    resultLowerFns: [_lowerFlatU16],
     hasResultPointer: false,
     funcTypeIsAsync: false,
     getCallbackFn: () => null,
@@ -17932,14 +17288,13 @@ let gen= (function* _initGenerator () {
   function trampoline22(handle) {
     const handleEntry = rscTableRemove(handleTable11, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable11.get(handleEntry.rep);
       if (rsc) {
         captureTable11.delete(handleEntry.rep);
         STORE_TRAP.disposed.add(rsc);
         if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (RequestOptions[symbolCabiDispose]) {
-        RequestOptions[symbolCabiDispose](handleEntry.rep);
+      } else if (IncomingResponse[symbolCabiDispose]) {
+        IncomingResponse[symbolCabiDispose](handleEntry.rep);
       }
     }
   }
@@ -17948,7 +17303,7 @@ let gen= (function* _initGenerator () {
     componentIdx: 0,
     isAsync: false,
     isManualAsync: _trampoline23.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2)],
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3)],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
       tableIdx: 0,
@@ -17978,44 +17333,12 @@ let gen= (function* _initGenerator () {
     getReallocFn: undefined,
     importFn: _trampoline23,
   });
-  function trampoline24(handle) {
-    const handleEntry = rscTableRemove(handleTable0, handle);
-    if (handleEntry.own) {
-      
-      const rsc = captureTable0.get(handleEntry.rep);
-      if (rsc) {
-        captureTable0.delete(handleEntry.rep);
-        STORE_TRAP.disposed.add(rsc);
-        if (rsc[symbolDispose]) rsc[symbolDispose]();
-      } else if (Pollable[symbolCabiDispose]) {
-        Pollable[symbolCabiDispose](handleEntry.rep);
-      }
-    }
-  }
-  let trampoline25 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 25,
+  let trampoline24 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 24,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline25.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 0)],
-    resultLowerFns: [_lowerFlatBool],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: null,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => null,
-    getReallocFn: undefined,
-    importFn: _trampoline25,
-  });
-  let trampoline26 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 26,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline26.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 3)],
+    isManualAsync: _trampoline24.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 2)],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
       tableIdx: 0,
@@ -18043,13 +17366,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
-    importFn: _trampoline26,
+    importFn: _trampoline24,
   });
-  let trampoline27 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 27,
+  let trampoline25 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 25,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline27.manuallyAsync,
+    isManualAsync: _trampoline25.manuallyAsync,
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
@@ -18078,12 +17401,42 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => null,
     getReallocFn: undefined,
+    importFn: _trampoline25,
+  });
+  function trampoline26(handle) {
+    const handleEntry = rscTableRemove(handleTable0, handle);
+    if (handleEntry.own) {
+      const rsc = captureTable0.get(handleEntry.rep);
+      if (rsc) {
+        captureTable0.delete(handleEntry.rep);
+        STORE_TRAP.disposed.add(rsc);
+        if (rsc[symbolDispose]) rsc[symbolDispose]();
+      } else if (Pollable[symbolCabiDispose]) {
+        Pollable[symbolCabiDispose](handleEntry.rep);
+      }
+    }
+  }
+  let trampoline27 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 27,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline27.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 0)],
+    resultLowerFns: [_lowerFlatBool],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: null,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => null,
+    getReallocFn: undefined,
     importFn: _trampoline27,
   });
   function trampoline28(handle) {
     const handleEntry = rscTableRemove(handleTable12, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable12.get(handleEntry.rep);
       if (rsc) {
         captureTable12.delete(handleEntry.rep);
@@ -18097,7 +17450,6 @@ let gen= (function* _initGenerator () {
   function trampoline29(handle) {
     const handleEntry = rscTableRemove(handleTable13, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable13.get(handleEntry.rep);
       if (rsc) {
         captureTable13.delete(handleEntry.rep);
@@ -18111,7 +17463,6 @@ let gen= (function* _initGenerator () {
   function trampoline30(handle) {
     const handleEntry = rscTableRemove(handleTable14, handle);
     if (handleEntry.own) {
-      
       const rsc = captureTable14.get(handleEntry.rep);
       if (rsc) {
         captureTable14.delete(handleEntry.rep);
@@ -18210,7 +17561,7 @@ let gen= (function* _initGenerator () {
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
-      tableIdx: 3,
+      tableIdx: 2,
       lowerFn: 
       function lowerImportedOwnedHost_InputStream(obj) {
         if (!(obj instanceof InputStream)) {
@@ -18218,9 +17569,9 @@ let gen= (function* _initGenerator () {
         }
         let handle = obj[symbolRscHandle];
         if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
-          captureTable3.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable3, rep);
+          const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
+          captureTable2.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable2, rep);
         }
         return handle;
       }
@@ -18245,7 +17596,7 @@ let gen= (function* _initGenerator () {
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
-      tableIdx: 2,
+      tableIdx: 3,
       lowerFn: 
       function lowerImportedOwnedHost_OutputStream(obj) {
         if (!(obj instanceof OutputStream)) {
@@ -18253,9 +17604,9 @@ let gen= (function* _initGenerator () {
         }
         let handle = obj[symbolRscHandle];
         if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-          captureTable2.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable2, rep);
+          const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
+          captureTable3.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable3, rep);
         }
         return handle;
       }
@@ -18280,7 +17631,7 @@ let gen= (function* _initGenerator () {
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatOwn({
       componentIdx: 0,
-      tableIdx: 2,
+      tableIdx: 3,
       lowerFn: 
       function lowerImportedOwnedHost_OutputStream(obj) {
         if (!(obj instanceof OutputStream)) {
@@ -18288,9 +17639,9 @@ let gen= (function* _initGenerator () {
         }
         let handle = obj[symbolRscHandle];
         if (!handle) {
-          const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-          captureTable2.set(rep, obj);
-          handle = rscTableCreateOwn(handleTable2, rep);
+          const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
+          captureTable3.set(rep, obj);
+          handle = rscTableCreateOwn(handleTable3, rep);
         }
         return handle;
       }
@@ -18307,11 +17658,263 @@ let gen= (function* _initGenerator () {
     getReallocFn: undefined,
     importFn: _trampoline36,
   });
-  let trampoline37 = _lowerImportBackwardsCompat.bind(null, {
+  let trampoline37 = _trampoline37.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$2, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
     trampolineIdx: 37,
     componentIdx: 0,
     isAsync: false,
     isManualAsync: _trampoline37.manuallyAsync,
+    paramLiftFns: [
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatOption({
+      caseMetas: [
+      [ 'none', null, 0, 0, 0 ],
+      [ 'some', _lowerFlatStringAny, 8, 4, 2],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      payloadMaybeNull: false,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline37,
+  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 37,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline37.manuallyAsync,
+    paramLiftFns: [
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatOption({
+      caseMetas: [
+      [ 'none', null, 0, 0, 0 ],
+      [ 'some', _lowerFlatStringAny, 8, 4, 2],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      payloadMaybeNull: false,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline37,
+  });
+  let trampoline38 = _trampoline38.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$2, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 38,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline38.manuallyAsync,
+    paramLiftFns: [
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],['expiresAfter', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatU64, 8, 8, 1],
+        ],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+        payloadMaybeNull: false,
+      })
+      , 16, 8 ],['accountId', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+      } ), 72, 8, 8 ],
+      ],
+      variantSize32: 72,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 13,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline38,
+  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 38,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline38.manuallyAsync,
+    paramLiftFns: [
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],['expiresAfter', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatU64, 8, 8, 1],
+        ],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+        payloadMaybeNull: false,
+      })
+      , 16, 8 ],['accountId', 
+      _lowerFlatOption({
+        caseMetas: [
+        [ 'none', null, 0, 0, 0 ],
+        [ 'some', _lowerFlatStringAny, 8, 4, 2],
+        ],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        payloadMaybeNull: false,
+      })
+      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
+        variantSize32: 16,
+        variantAlign32: 8,
+        variantPayloadOffset32: 8,
+        variantFlatCount: 2,
+      } ), 72, 8, 8 ],
+      ],
+      variantSize32: 72,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 13,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline38,
+  });
+  let trampoline39 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 39,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline39.manuallyAsync,
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatList({
       elemLowerFn: _lowerFlatStringAny,
@@ -18328,13 +17931,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: () => realloc0,
-    importFn: _trampoline37,
+    importFn: _trampoline39,
   });
-  let trampoline38 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 38,
+  let trampoline40 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 40,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline38.manuallyAsync,
+    isManualAsync: _trampoline40.manuallyAsync,
     paramLiftFns: [],
     resultLowerFns: [_lowerFlatList({
       elemLowerFn: _lowerFlatTuple({ elemLowerMetas: [[_lowerFlatStringAny, 8, 4],[_lowerFlatStringAny, 8, 4],], size32: 16, align32: 4 }),
@@ -18342,258 +17945,6 @@ let gen= (function* _initGenerator () {
       elemAlign32: 4,
       typedArray: undefined,
     })],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
-    importFn: _trampoline38,
-  });
-  let trampoline39 = _trampoline39.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$2, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 39,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline39.manuallyAsync,
-    paramLiftFns: [
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatOption({
-      caseMetas: [
-      [ 'none', null, 0, 0, 0 ],
-      [ 'some', _lowerFlatStringAny, 8, 4, 2],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      payloadMaybeNull: false,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
-    importFn: _trampoline39,
-  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 39,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline39.manuallyAsync,
-    paramLiftFns: [
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatOption({
-      caseMetas: [
-      [ 'none', null, 0, 0, 0 ],
-      [ 'some', _lowerFlatStringAny, 8, 4, 2],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      payloadMaybeNull: false,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
-    importFn: _trampoline39,
-  });
-  let trampoline40 = _trampoline40.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$2, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 40,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline40.manuallyAsync,
-    paramLiftFns: [
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],['expiresAfter', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatU64, 8, 8, 1],
-        ],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-        payloadMaybeNull: false,
-      })
-      , 16, 8 ],['accountId', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-      } ), 72, 8, 8 ],
-      ],
-      variantSize32: 72,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 13,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
-    importFn: _trampoline40,
-  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 40,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline40.manuallyAsync,
-    paramLiftFns: [
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatRecord({ fieldMetas: [['accessKeyId', _lowerFlatStringAny, 8, 4 ],['secretAccessKey', _lowerFlatStringAny, 8, 4 ],['sessionToken', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],['expiresAfter', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatU64, 8, 8, 1],
-        ],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-        payloadMaybeNull: false,
-      })
-      , 16, 8 ],['accountId', 
-      _lowerFlatOption({
-        caseMetas: [
-        [ 'none', null, 0, 0, 0 ],
-        [ 'some', _lowerFlatStringAny, 8, 4, 2],
-        ],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        payloadMaybeNull: false,
-      })
-      , 12, 4 ],], size32: 64, align32: 8 }), 72, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "credentials-not-loaded", null, 0, 0, 0 ],[ "provider-timed-out", _lowerFlatRecord({ fieldMetas: [['duration', _lowerFlatU64, 8, 8 ],], size32: 8, align32: 8 }), 8, 8, 1 ],[ "invalid-configuration", null, 0, 0, 0 ],[ "provider-error", null, 0, 0, 0 ],[ "unhandled", null, 0, 0, 0 ],],
-        variantSize32: 16,
-        variantAlign32: 8,
-        variantPayloadOffset32: 8,
-        variantFlatCount: 2,
-      } ), 72, 8, 8 ],
-      ],
-      variantSize32: 72,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 13,
-    })
-    ],
     hasResultPointer: true,
     funcTypeIsAsync: false,
     getCallbackFn: () => null,
@@ -18628,23 +17979,531 @@ let gen= (function* _initGenerator () {
     componentIdx: 0,
     isAsync: false,
     isManualAsync: _trampoline42.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 4)],
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3)],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatU64, 16, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 16, 8, 8 ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline42,
+  });
+  let trampoline43 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 43,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline43.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3),_liftFlatList({
+      elemLiftFn: _liftFlatU8,
+      elemAlign32: 1,
+      elemSize32: 1,
+      typedArray: Uint8Array,
+    })],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 12, 4, 4 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 12, 4, 4 ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline43,
+  });
+  let trampoline44 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 44,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline44.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3),_liftFlatBorrow.bind(null, 2),_liftFlatU64],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatU64, 16, 8, 8 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 16, 8, 8 ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 8,
+      variantPayloadOffset32: 8,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline44,
+  });
+  let trampoline45 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 45,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline45.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 2),_liftFlatU64],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatList({
+        elemLowerFn: _lowerFlatU8,
+        elemSize32: 1,
+        elemAlign32: 1,
+        typedArray: Uint8Array,
+      }), 12, 4, 4 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 12, 4, 4 ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline45,
+  });
+  let trampoline46 = _trampoline46.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$3, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 46,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline46.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3)],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 12, 4, 4 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 12, 4, 4 ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline46,
+  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 46,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline46.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 3)],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 12, 4, 4 ],
+      [ 'err', _lowerFlatVariant({
+        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
+          componentIdx: 0,
+          tableIdx: 1,
+          lowerFn: 
+          function lowerImportedOwnedHost_Error$1(obj) {
+            if (!(obj instanceof Error$1)) {
+              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
+            }
+            let handle = obj[symbolRscHandle];
+            if (!handle) {
+              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
+              captureTable1.set(rep, obj);
+              handle = rscTableCreateOwn(handleTable1, rep);
+            }
+            return handle;
+          }
+          ,
+        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
+        variantSize32: 8,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 2,
+      } ), 12, 4, 4 ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline46,
+  });
+  let trampoline47 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 47,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline47.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 1)],
+    resultLowerFns: [_lowerFlatStringAny],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: () => realloc0,
+    importFn: _trampoline47,
+  });
+  let trampoline48 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 48,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline48.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 8),_liftFlatVariant({
+      caseMetas: [["get", null, 0, 0, 0, []],["head", null, 0, 0, 0, []],["post", null, 0, 0, 0, []],["put", null, 0, 0, 0, []],["delete", null, 0, 0, 0, []],["connect", null, 0, 0, 0, []],["options", null, 0, 0, 0, []],["trace", null, 0, 0, 0, []],["patch", null, 0, 0, 0, []],["other", _liftFlatStringAny, 8, 4, 2, ['i32','i32']],],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+    } )],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline48,
+  });
+  let trampoline49 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 49,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline49.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 8),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatVariant({
+        caseMetas: [["HTTP", null, 0, 0, 0, []],["HTTPS", null, 0, 0, 0, []],["other", _liftFlatStringAny, 8, 4, 2, ['i32','i32']],],
+        variantSize32: 12,
+        variantAlign32: 4,
+        variantPayloadOffset32: 4,
+        variantFlatCount: 3,
+        variantPayloadFlatTypes: ['i32','i32'],
+      } ), 12, 4, 3, ['i32','i32','i32'] ],
+      ],
+      variantSize32: 16,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 4,
+      variantPayloadFlatTypes: ['i32','i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline49,
+  });
+  let trampoline50 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 50,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline50.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 8),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline50,
+  });
+  let trampoline51 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 51,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline51.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 8),
+    _liftFlatOption({
+      caseMetas: [
+      ['none', null, 0, 0, 0, [] ],
+      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
+      ],
+      variantSize32: 12,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 3,
+      variantPayloadFlatTypes: ['i32','i32'],
+      payloadMaybeNull: false,
+    })
+    ],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', null, 1, 1, 1 ],
+      [ 'err', null, 1, 1, 1 ],
+      ],
+      variantSize32: 1,
+      variantAlign32: 1,
+      variantPayloadOffset32: 1,
+      variantFlatCount: 1,
+    })
+    ],
+    hasResultPointer: false,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline51,
+  });
+  let trampoline52 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 52,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline52.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 8)],
     resultLowerFns: [
     _lowerFlatResult({
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 2,
+        tableIdx: 5,
         lowerFn: 
-        function lowerImportedOwnedHost_OutputStream(obj) {
-          if (!(obj instanceof OutputStream)) {
-            throw new TypeError('Resource error: Not a valid \"OutputStream\" resource.');
+        function lowerImportedOwnedHost_OutgoingBody(obj) {
+          if (!(obj instanceof OutgoingBody)) {
+            throw new TypeError('Resource error: Not a valid \"OutgoingBody\" resource.');
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-            captureTable2.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable2, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt5) >>> 0;
+            captureTable5.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable5, rep);
           }
           return handle;
         }
@@ -18667,13 +18526,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: undefined,
-    importFn: _trampoline42,
+    importFn: _trampoline52,
   });
-  let trampoline43 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 43,
+  let trampoline53 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 53,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline43.manuallyAsync,
+    isManualAsync: _trampoline53.manuallyAsync,
     paramLiftFns: [_liftFlatBorrow.bind(null, 5)],
     resultLowerFns: [
     _lowerFlatResult({
@@ -18682,9 +18541,9 @@ let gen= (function* _initGenerator () {
         componentIdx: 0,
         tableIdx: 3,
         lowerFn: 
-        function lowerImportedOwnedHost_InputStream(obj) {
-          if (!(obj instanceof InputStream)) {
-            throw new TypeError('Resource error: Not a valid \"InputStream\" resource.');
+        function lowerImportedOwnedHost_OutputStream(obj) {
+          if (!(obj instanceof OutputStream)) {
+            throw new TypeError('Resource error: Not a valid \"OutputStream\" resource.');
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
@@ -18713,14 +18572,60 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: undefined,
-    importFn: _trampoline43,
+    importFn: _trampoline53,
   });
-  let trampoline44 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 44,
+  let trampoline54 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 54,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline44.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 8)],
+    isManualAsync: _trampoline54.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 4)],
+    resultLowerFns: [
+    _lowerFlatResult({
+      caseMetas: [
+      [ 'ok', _lowerFlatOwn({
+        componentIdx: 0,
+        tableIdx: 2,
+        lowerFn: 
+        function lowerImportedOwnedHost_InputStream(obj) {
+          if (!(obj instanceof InputStream)) {
+            throw new TypeError('Resource error: Not a valid \"InputStream\" resource.');
+          }
+          let handle = obj[symbolRscHandle];
+          if (!handle) {
+            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
+            captureTable2.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable2, rep);
+          }
+          return handle;
+        }
+        ,
+      }), 8, 4, 4 ],
+      [ 'err', null, 8, 4, 4 ],
+      ],
+      variantSize32: 8,
+      variantAlign32: 4,
+      variantPayloadOffset32: 4,
+      variantFlatCount: 2,
+    })
+    ],
+    hasResultPointer: true,
+    funcTypeIsAsync: false,
+    getCallbackFn: () => null,
+    getPostReturnFn: () => null,
+    isCancellable: false,
+    memoryIdx: 0,
+    stringEncoding: 'utf8',
+    getMemoryFn: () => memory0,
+    getReallocFn: undefined,
+    importFn: _trampoline54,
+  });
+  let trampoline55 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 55,
+    componentIdx: 0,
+    isAsync: false,
+    isManualAsync: _trampoline55.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 10)],
     resultLowerFns: [
     _lowerFlatOption({
       caseMetas: [
@@ -18733,7 +18638,7 @@ let gen= (function* _initGenerator () {
           caseMetas: [
           [ 'ok', _lowerFlatOwn({
             componentIdx: 0,
-            tableIdx: 9,
+            tableIdx: 11,
             lowerFn: 
             function lowerImportedOwnedHost_IncomingResponse(obj) {
               if (!(obj instanceof IncomingResponse)) {
@@ -18741,9 +18646,9 @@ let gen= (function* _initGenerator () {
               }
               let handle = obj[symbolRscHandle];
               if (!handle) {
-                const rep = (obj[symbolRscRep] ?? ++captureCnt9) >>> 0;
-                captureTable9.set(rep, obj);
-                handle = rscTableCreateOwn(handleTable9, rep);
+                const rep = (obj[symbolRscRep] ?? ++captureCnt11) >>> 0;
+                captureTable11.set(rep, obj);
+                handle = rscTableCreateOwn(handleTable11, rep);
               }
               return handle;
             }
@@ -19052,229 +18957,14 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: () => realloc0,
-    importFn: _trampoline44,
+    importFn: _trampoline55,
   });
-  let trampoline45 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 45,
+  let trampoline56 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 56,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline45.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 9)],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatOwn({
-        componentIdx: 0,
-        tableIdx: 5,
-        lowerFn: 
-        function lowerImportedOwnedHost_IncomingBody(obj) {
-          if (!(obj instanceof IncomingBody)) {
-            throw new TypeError('Resource error: Not a valid \"IncomingBody\" resource.');
-          }
-          let handle = obj[symbolRscHandle];
-          if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt5) >>> 0;
-            captureTable5.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable5, rep);
-          }
-          return handle;
-        }
-        ,
-      }), 8, 4, 4 ],
-      [ 'err', null, 8, 4, 4 ],
-      ],
-      variantSize32: 8,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 2,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline45,
-  });
-  let trampoline46 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 46,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline46.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 10),_liftFlatVariant({
-      caseMetas: [["get", null, 0, 0, 0, []],["head", null, 0, 0, 0, []],["post", null, 0, 0, 0, []],["put", null, 0, 0, 0, []],["delete", null, 0, 0, 0, []],["connect", null, 0, 0, 0, []],["options", null, 0, 0, 0, []],["trace", null, 0, 0, 0, []],["patch", null, 0, 0, 0, []],["other", _liftFlatStringAny, 8, 4, 2, ['i32','i32']],],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-    } )],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline46,
-  });
-  let trampoline47 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 47,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline47.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 10),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatVariant({
-        caseMetas: [["HTTP", null, 0, 0, 0, []],["HTTPS", null, 0, 0, 0, []],["other", _liftFlatStringAny, 8, 4, 2, ['i32','i32']],],
-        variantSize32: 12,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 3,
-        variantPayloadFlatTypes: ['i32','i32'],
-      } ), 12, 4, 3, ['i32','i32','i32'] ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 4,
-      variantPayloadFlatTypes: ['i32','i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline47,
-  });
-  let trampoline48 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 48,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline48.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 10),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline48,
-  });
-  let trampoline49 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 49,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline49.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 10),
-    _liftFlatOption({
-      caseMetas: [
-      ['none', null, 0, 0, 0, [] ],
-      ['some', _liftFlatStringAny, 8, 4, 2, ['i32','i32'] ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-      variantPayloadFlatTypes: ['i32','i32'],
-      payloadMaybeNull: false,
-    })
-    ],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 1, 1, 1 ],
-      [ 'err', null, 1, 1, 1 ],
-      ],
-      variantSize32: 1,
-      variantAlign32: 1,
-      variantPayloadOffset32: 1,
-      variantFlatCount: 1,
-    })
-    ],
-    hasResultPointer: false,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline49,
-  });
-  let trampoline50 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 50,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline50.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 10)],
+    isManualAsync: _trampoline56.manuallyAsync,
+    paramLiftFns: [_liftFlatBorrow.bind(null, 11)],
     resultLowerFns: [
     _lowerFlatResult({
       caseMetas: [
@@ -19282,9 +18972,9 @@ let gen= (function* _initGenerator () {
         componentIdx: 0,
         tableIdx: 4,
         lowerFn: 
-        function lowerImportedOwnedHost_OutgoingBody(obj) {
-          if (!(obj instanceof OutgoingBody)) {
-            throw new TypeError('Resource error: Not a valid \"OutgoingBody\" resource.');
+        function lowerImportedOwnedHost_IncomingBody(obj) {
+          if (!(obj instanceof IncomingBody)) {
+            throw new TypeError('Resource error: Not a valid \"IncomingBody\" resource.');
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
@@ -19313,13 +19003,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: undefined,
-    importFn: _trampoline50,
+    importFn: _trampoline56,
   });
-  let trampoline51 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 51,
+  let trampoline57 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 57,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline51.manuallyAsync,
+    isManualAsync: _trampoline57.manuallyAsync,
     paramLiftFns: [_liftFlatBorrow.bind(null, 6)],
     resultLowerFns: [
     _lowerFlatOption({
@@ -19664,29 +19354,31 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: () => realloc0,
-    importFn: _trampoline51,
+    importFn: _trampoline57,
   });
-  let trampoline52 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 52,
+  let trampoline58 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 58,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline52.manuallyAsync,
+    isManualAsync: _trampoline58.manuallyAsync,
     paramLiftFns: [_liftFlatOwn({
       componentIdx: 0,
-      tableIdx: 4,
+      tableIdx: 5,
       classNameFn: () => OutgoingBody,
       createResourceFn: 
       (handle) => {
-        const rep = handleTable4[(handle << 1) + 1] % T_OWN;
-        let resourceObj = captureTable4.get(rep);
+        const entry = rscTableGet(handleTable5, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+        const rep = entry.rep;
+        let resourceObj = captureTable5.get(rep);
         if (!resourceObj) {
           resourceObj = Object.create(OutgoingBody.prototype);
           Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
           Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
         } else {
-          captureTable4.delete(rep);
+          captureTable5.delete(rep);
         }
-        rscTableRemove(handleTable4, handle);
+        rscTableRemove(handleTable5, handle);
         return resourceObj;
       }
       ,
@@ -19701,7 +19393,9 @@ let gen= (function* _initGenerator () {
         classNameFn: () => Fields,
         createResourceFn: 
         (handle) => {
-          const rep = handleTable7[(handle << 1) + 1] % T_OWN;
+          const entry = rscTableGet(handleTable7, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+          if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+          const rep = entry.rep;
           let resourceObj = captureTable7.get(rep);
           if (!resourceObj) {
             resourceObj = Object.create(Fields.prototype);
@@ -20016,13 +19710,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: () => realloc0,
-    importFn: _trampoline52,
+    importFn: _trampoline58,
   });
-  let trampoline53 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 53,
+  let trampoline59 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 59,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline53.manuallyAsync,
+    isManualAsync: _trampoline59.manuallyAsync,
     paramLiftFns: [_liftFlatBorrow.bind(null, 7),_liftFlatStringAny,_liftFlatList({
       elemLiftFn: _liftFlatU8,
       elemAlign32: 1,
@@ -20056,13 +19750,13 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: undefined,
-    importFn: _trampoline53,
+    importFn: _trampoline59,
   });
-  let trampoline54 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 54,
+  let trampoline60 = _lowerImportBackwardsCompat.bind(null, {
+    trampolineIdx: 60,
     componentIdx: 0,
     isAsync: false,
-    isManualAsync: _trampoline54.manuallyAsync,
+    isManualAsync: _trampoline60.manuallyAsync,
     paramLiftFns: [_liftFlatBorrow.bind(null, 7)],
     resultLowerFns: [_lowerFlatList({
       elemLowerFn: _lowerFlatTuple({ elemLowerMetas: [[_lowerFlatStringAny, 8, 4],[_lowerFlatList({
@@ -20084,345 +19778,6 @@ let gen= (function* _initGenerator () {
     stringEncoding: 'utf8',
     getMemoryFn: () => memory0,
     getReallocFn: () => realloc0,
-    importFn: _trampoline54,
-  });
-  let trampoline55 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 55,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline55.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2),_liftFlatBorrow.bind(null, 3),_liftFlatU64],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatU64, 16, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 16, 8, 8 ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline55,
-  });
-  let trampoline56 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 56,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline56.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2)],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatU64, 16, 8, 8 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 16, 8, 8 ],
-      ],
-      variantSize32: 16,
-      variantAlign32: 8,
-      variantPayloadOffset32: 8,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline56,
-  });
-  let trampoline57 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 57,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline57.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2),_liftFlatList({
-      elemLiftFn: _liftFlatU8,
-      elemAlign32: 1,
-      elemSize32: 1,
-      typedArray: Uint8Array,
-    })],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 12, 4, 4 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 12, 4, 4 ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline57,
-  });
-  let trampoline58 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 58,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline58.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 3),_liftFlatU64],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', _lowerFlatList({
-        elemLowerFn: _lowerFlatU8,
-        elemSize32: 1,
-        elemAlign32: 1,
-        typedArray: Uint8Array,
-      }), 12, 4, 4 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 12, 4, 4 ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
-    importFn: _trampoline58,
-  });
-  let trampoline59 = _trampoline59.manuallyAsync ? _conditionalSuspendingHostImport(hostImportModule$3, 0, _suspendingImport(0, _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 59,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline59.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2)],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 12, 4, 4 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 12, 4, 4 ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline59,
-  }), false, false, false, true)) : _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 59,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline59.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 2)],
-    resultLowerFns: [
-    _lowerFlatResult({
-      caseMetas: [
-      [ 'ok', null, 12, 4, 4 ],
-      [ 'err', _lowerFlatVariant({
-        caseMetas: [[ "last-operation-failed", _lowerFlatOwn({
-          componentIdx: 0,
-          tableIdx: 1,
-          lowerFn: 
-          function lowerImportedOwnedHost_Error$1(obj) {
-            if (!(obj instanceof Error$1)) {
-              throw new TypeError('Resource error: Not a valid \"Error$1\" resource.');
-            }
-            let handle = obj[symbolRscHandle];
-            if (!handle) {
-              const rep = (obj[symbolRscRep] ?? ++captureCnt1) >>> 0;
-              captureTable1.set(rep, obj);
-              handle = rscTableCreateOwn(handleTable1, rep);
-            }
-            return handle;
-          }
-          ,
-        }), 4, 4, 1 ],[ "closed", null, 0, 0, 0 ],],
-        variantSize32: 8,
-        variantAlign32: 4,
-        variantPayloadOffset32: 4,
-        variantFlatCount: 2,
-      } ), 12, 4, 4 ],
-      ],
-      variantSize32: 12,
-      variantAlign32: 4,
-      variantPayloadOffset32: 4,
-      variantFlatCount: 3,
-    })
-    ],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: undefined,
-    importFn: _trampoline59,
-  });
-  let trampoline60 = _lowerImportBackwardsCompat.bind(null, {
-    trampolineIdx: 60,
-    componentIdx: 0,
-    isAsync: false,
-    isManualAsync: _trampoline60.manuallyAsync,
-    paramLiftFns: [_liftFlatBorrow.bind(null, 1)],
-    resultLowerFns: [_lowerFlatStringAny],
-    hasResultPointer: true,
-    funcTypeIsAsync: false,
-    getCallbackFn: () => null,
-    getPostReturnFn: () => null,
-    isCancellable: false,
-    memoryIdx: 0,
-    stringEncoding: 'utf8',
-    getMemoryFn: () => memory0,
-    getReallocFn: () => realloc0,
     importFn: _trampoline60,
   });
   let trampoline61 = _lowerImportBackwardsCompat.bind(null, {
@@ -20432,20 +19787,22 @@ let gen= (function* _initGenerator () {
     isManualAsync: _trampoline61.manuallyAsync,
     paramLiftFns: [_liftFlatOwn({
       componentIdx: 0,
-      tableIdx: 10,
+      tableIdx: 8,
       classNameFn: () => OutgoingRequest,
       createResourceFn: 
       (handle) => {
-        const rep = handleTable10[(handle << 1) + 1] % T_OWN;
-        let resourceObj = captureTable10.get(rep);
+        const entry = rscTableGet(handleTable8, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+        if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+        const rep = entry.rep;
+        let resourceObj = captureTable8.get(rep);
         if (!resourceObj) {
           resourceObj = Object.create(OutgoingRequest.prototype);
           Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
           Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
         } else {
-          captureTable10.delete(rep);
+          captureTable8.delete(rep);
         }
-        rscTableRemove(handleTable10, handle);
+        rscTableRemove(handleTable8, handle);
         return resourceObj;
       }
       ,
@@ -20456,20 +19813,22 @@ let gen= (function* _initGenerator () {
       ['none', null, 0, 0, 0, [] ],
       ['some', _liftFlatOwn({
         componentIdx: 0,
-        tableIdx: 11,
+        tableIdx: 9,
         classNameFn: () => RequestOptions,
         createResourceFn: 
         (handle) => {
-          const rep = handleTable11[(handle << 1) + 1] % T_OWN;
-          let resourceObj = captureTable11.get(rep);
+          const entry = rscTableGet(handleTable9, handle); if (!entry.own) { throw new WebAssemblyRuntimeError('cannot lift a borrow handle as own'); }
+          if (entry.scope !== 0) { throw new WebAssemblyRuntimeError('cannot remove owned resource while borrowed'); }
+          const rep = entry.rep;
+          let resourceObj = captureTable9.get(rep);
           if (!resourceObj) {
             resourceObj = Object.create(RequestOptions.prototype);
             Object.defineProperty(resourceObj, symbolRscHandle, { writable: true, value: handle });
             Object.defineProperty(resourceObj, symbolRscRep, { writable: true, value: rep });
           } else {
-            captureTable11.delete(rep);
+            captureTable9.delete(rep);
           }
-          rscTableRemove(handleTable11, handle);
+          rscTableRemove(handleTable9, handle);
           return resourceObj;
         }
         ,
@@ -20489,7 +19848,7 @@ let gen= (function* _initGenerator () {
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 8,
+        tableIdx: 10,
         lowerFn: 
         function lowerImportedOwnedHost_FutureIncomingResponse(obj) {
           if (!(obj instanceof FutureIncomingResponse)) {
@@ -20497,9 +19856,9 @@ let gen= (function* _initGenerator () {
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt8) >>> 0;
-            captureTable8.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable8, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt10) >>> 0;
+            captureTable10.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable10, rep);
           }
           return handle;
         }
@@ -20860,7 +20219,7 @@ let gen= (function* _initGenerator () {
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 3,
+        tableIdx: 2,
         lowerFn: 
         function lowerImportedOwnedHost_InputStream(obj) {
           if (!(obj instanceof InputStream)) {
@@ -20868,9 +20227,9 @@ let gen= (function* _initGenerator () {
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
-            captureTable3.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable3, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
+            captureTable2.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable2, rep);
           }
           return handle;
         }
@@ -20914,7 +20273,7 @@ let gen= (function* _initGenerator () {
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 2,
+        tableIdx: 3,
         lowerFn: 
         function lowerImportedOwnedHost_OutputStream(obj) {
           if (!(obj instanceof OutputStream)) {
@@ -20922,9 +20281,9 @@ let gen= (function* _initGenerator () {
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-            captureTable2.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable2, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
+            captureTable3.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable3, rep);
           }
           return handle;
         }
@@ -20968,7 +20327,7 @@ let gen= (function* _initGenerator () {
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 2,
+        tableIdx: 3,
         lowerFn: 
         function lowerImportedOwnedHost_OutputStream(obj) {
           if (!(obj instanceof OutputStream)) {
@@ -20976,9 +20335,9 @@ let gen= (function* _initGenerator () {
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-            captureTable2.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable2, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
+            captureTable3.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable3, rep);
           }
           return handle;
         }
@@ -21021,7 +20380,7 @@ let gen= (function* _initGenerator () {
       caseMetas: [
       [ 'ok', _lowerFlatOwn({
         componentIdx: 0,
-        tableIdx: 2,
+        tableIdx: 3,
         lowerFn: 
         function lowerImportedOwnedHost_OutputStream(obj) {
           if (!(obj instanceof OutputStream)) {
@@ -21029,9 +20388,9 @@ let gen= (function* _initGenerator () {
           }
           let handle = obj[symbolRscHandle];
           if (!handle) {
-            const rep = (obj[symbolRscRep] ?? ++captureCnt2) >>> 0;
-            captureTable2.set(rep, obj);
-            handle = rscTableCreateOwn(handleTable2, rep);
+            const rep = (obj[symbolRscRep] ?? ++captureCnt3) >>> 0;
+            captureTable3.set(rep, obj);
+            handle = rscTableCreateOwn(handleTable3, rep);
           }
           return handle;
         }
@@ -21625,180 +20984,206 @@ let gen= (function* _initGenerator () {
     
     ({ exports: exports0 } = yield instantiateCore(yield module1));
     ({ exports: exports1 } = yield instantiateCore(yield module0, {
-      "component:providers-adapter/providers": {
-        "provide-credentials": Object.assign(exports0["3"], { _jcoMaySuspend: false }),
-        "provide-region": Object.assign(exports0["2"], { _jcoMaySuspend: false }),
+      __proto__: null,
+      ["component:providers-adapter/providers"]: {
+        __proto__: null,
+        ["provide-credentials"]: Object.assign(exports0["1"], { _jcoMaySuspend: false }),
+        ["provide-region"]: Object.assign(exports0["0"], { _jcoMaySuspend: false }),
       },
-      "wasi:cli/environment@0.2.12": {
-        "get-arguments": Object.assign(exports0["0"], { _jcoMaySuspend: false }),
-        "get-environment": Object.assign(exports0["1"], { _jcoMaySuspend: false }),
+      ["wasi:cli/environment@0.2.12"]: {
+        __proto__: null,
+        ["get-arguments"]: Object.assign(exports0["2"], { _jcoMaySuspend: false }),
+        ["get-environment"]: Object.assign(exports0["3"], { _jcoMaySuspend: false }),
       },
-      "wasi:cli/exit@0.2.12": {
-        exit: Object.assign(_guardTrap(0, trampoline31, false), { _jcoMaySuspend: false }),
-        "exit-with-code": Object.assign(_guardTrap(0, trampoline32, false), { _jcoMaySuspend: false }),
+      ["wasi:cli/exit@0.2.12"]: {
+        __proto__: null,
+        ["exit"]: Object.assign(_guardTrap(0, trampoline31, false), { _jcoMaySuspend: false }),
+        ["exit-with-code"]: Object.assign(_guardTrap(0, trampoline32, false), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/stderr@0.2.12": {
-        "get-stderr": Object.assign(_guardTrap(0, trampoline36, false), { _jcoMaySuspend: false }),
+      ["wasi:cli/stderr@0.2.12"]: {
+        __proto__: null,
+        ["get-stderr"]: Object.assign(_guardTrap(0, trampoline36, false), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/stdin@0.2.12": {
-        "get-stdin": Object.assign(_guardTrap(0, trampoline34, false), { _jcoMaySuspend: false }),
+      ["wasi:cli/stdin@0.2.12"]: {
+        __proto__: null,
+        ["get-stdin"]: Object.assign(_guardTrap(0, trampoline34, false), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/stdout@0.2.12": {
-        "get-stdout": Object.assign(_guardTrap(0, trampoline35, false), { _jcoMaySuspend: false }),
+      ["wasi:cli/stdout@0.2.12"]: {
+        __proto__: null,
+        ["get-stdout"]: Object.assign(_guardTrap(0, trampoline35, false), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/terminal-input@0.2.12": {
-        "[resource-drop]terminal-input": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline28), true), { _jcoMaySuspend: false }),
+      ["wasi:cli/terminal-input@0.2.12"]: {
+        __proto__: null,
+        ["[resource-drop]terminal-input"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline28), true), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/terminal-output@0.2.12": {
-        "[resource-drop]terminal-output": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline29), true), { _jcoMaySuspend: false }),
+      ["wasi:cli/terminal-output@0.2.12"]: {
+        __proto__: null,
+        ["[resource-drop]terminal-output"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline29), true), { _jcoMaySuspend: false }),
       },
-      "wasi:cli/terminal-stderr@0.2.12": {
-        "get-terminal-stderr": Object.assign(exports0["35"], { _jcoMaySuspend: false }),
+      ["wasi:cli/terminal-stderr@0.2.12"]: {
+        __proto__: null,
+        ["get-terminal-stderr"]: Object.assign(exports0["35"], { _jcoMaySuspend: false }),
       },
-      "wasi:cli/terminal-stdin@0.2.12": {
-        "get-terminal-stdin": Object.assign(exports0["33"], { _jcoMaySuspend: false }),
+      ["wasi:cli/terminal-stdin@0.2.12"]: {
+        __proto__: null,
+        ["get-terminal-stdin"]: Object.assign(exports0["33"], { _jcoMaySuspend: false }),
       },
-      "wasi:cli/terminal-stdout@0.2.12": {
-        "get-terminal-stdout": Object.assign(exports0["34"], { _jcoMaySuspend: false }),
+      ["wasi:cli/terminal-stdout@0.2.12"]: {
+        __proto__: null,
+        ["get-terminal-stdout"]: Object.assign(exports0["34"], { _jcoMaySuspend: false }),
       },
-      "wasi:clocks/monotonic-clock@0.2.12": {
-        now: Object.assign(_guardTrap(0, trampoline15, false), { _jcoMaySuspend: false }),
-        "subscribe-duration": trampoline14,
+      ["wasi:clocks/monotonic-clock@0.2.12"]: {
+        __proto__: null,
+        ["now"]: Object.assign(_guardTrap(0, trampoline7, false), { _jcoMaySuspend: false }),
+        ["subscribe-duration"]: trampoline6,
       },
-      "wasi:clocks/wall-clock@0.2.12": {
-        now: Object.assign(exports0["36"], { _jcoMaySuspend: false }),
+      ["wasi:clocks/wall-clock@0.2.12"]: {
+        __proto__: null,
+        ["now"]: Object.assign(exports0["36"], { _jcoMaySuspend: false }),
       },
-      "wasi:filesystem/preopens@0.2.12": {
-        "get-directories": Object.assign(exports0["37"], { _jcoMaySuspend: false }),
+      ["wasi:filesystem/preopens@0.2.12"]: {
+        __proto__: null,
+        ["get-directories"]: Object.assign(exports0["37"], { _jcoMaySuspend: false }),
       },
-      "wasi:filesystem/types@0.2.12": {
-        "[method]descriptor.append-via-stream": Object.assign(exports0["28"], { _jcoMaySuspend: false }),
-        "[method]descriptor.get-flags": Object.assign(exports0["29"], { _jcoMaySuspend: false }),
-        "[method]descriptor.metadata-hash": Object.assign(exports0["32"], { _jcoMaySuspend: false }),
-        "[method]descriptor.open-at": Object.assign(exports0["31"], { _jcoMaySuspend: false }),
-        "[method]descriptor.read-via-stream": Object.assign(exports0["26"], { _jcoMaySuspend: false }),
-        "[method]descriptor.stat": Object.assign(exports0["30"], { _jcoMaySuspend: false }),
-        "[method]descriptor.write-via-stream": Object.assign(exports0["27"], { _jcoMaySuspend: false }),
-        "[resource-drop]descriptor": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline30), true), { _jcoMaySuspend: false }),
+      ["wasi:filesystem/types@0.2.12"]: {
+        __proto__: null,
+        ["[method]descriptor.append-via-stream"]: Object.assign(exports0["28"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.get-flags"]: Object.assign(exports0["29"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.metadata-hash"]: Object.assign(exports0["32"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.open-at"]: Object.assign(exports0["31"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.read-via-stream"]: Object.assign(exports0["26"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.stat"]: Object.assign(exports0["30"], { _jcoMaySuspend: false }),
+        ["[method]descriptor.write-via-stream"]: Object.assign(exports0["27"], { _jcoMaySuspend: false }),
+        ["[resource-drop]descriptor"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline30), true), { _jcoMaySuspend: false }),
       },
-      "wasi:http/outgoing-handler@0.2.12": {
-        handle: Object.assign(exports0["24"], { _jcoMaySuspend: false }),
+      ["wasi:http/outgoing-handler@0.2.12"]: {
+        __proto__: null,
+        ["handle"]: Object.assign(exports0["24"], { _jcoMaySuspend: false }),
       },
-      "wasi:http/types@0.2.12": {
-        "[constructor]fields": Object.assign(_guardTrap(0, trampoline27, false), { _jcoMaySuspend: false }),
-        "[constructor]outgoing-request": Object.assign(_guardTrap(0, trampoline16, false), { _jcoMaySuspend: false }),
-        "[constructor]request-options": Object.assign(_guardTrap(0, trampoline18, false), { _jcoMaySuspend: false }),
-        "[method]fields.append": Object.assign(exports0["16"], { _jcoMaySuspend: false }),
-        "[method]fields.entries": Object.assign(exports0["17"], { _jcoMaySuspend: false }),
-        "[method]future-incoming-response.get": Object.assign(exports0["7"], { _jcoMaySuspend: false }),
-        "[method]future-incoming-response.subscribe": Object.assign(_guardTrap(0, trampoline8, false), { _jcoMaySuspend: false }),
-        "[method]future-trailers.get": Object.assign(exports0["14"], { _jcoMaySuspend: false }),
-        "[method]future-trailers.subscribe": Object.assign(_guardTrap(0, trampoline4, false), { _jcoMaySuspend: false }),
-        "[method]incoming-body.stream": Object.assign(exports0["6"], { _jcoMaySuspend: false }),
-        "[method]incoming-response.consume": Object.assign(exports0["8"], { _jcoMaySuspend: false }),
-        "[method]incoming-response.headers": Object.assign(_guardTrap(0, trampoline10, false), { _jcoMaySuspend: false }),
-        "[method]incoming-response.status": Object.assign(_guardTrap(0, trampoline11, false), { _jcoMaySuspend: false }),
-        "[method]outgoing-body.write": Object.assign(exports0["5"], { _jcoMaySuspend: false }),
-        "[method]outgoing-request.body": Object.assign(exports0["13"], { _jcoMaySuspend: false }),
-        "[method]outgoing-request.set-authority": Object.assign(exports0["11"], { _jcoMaySuspend: false }),
-        "[method]outgoing-request.set-method": Object.assign(exports0["9"], { _jcoMaySuspend: false }),
-        "[method]outgoing-request.set-path-with-query": Object.assign(exports0["12"], { _jcoMaySuspend: false }),
-        "[method]outgoing-request.set-scheme": Object.assign(exports0["10"], { _jcoMaySuspend: false }),
-        "[method]request-options.set-between-bytes-timeout": Object.assign(_guardTrap(0, trampoline21, false), { _jcoMaySuspend: false }),
-        "[method]request-options.set-connect-timeout": Object.assign(_guardTrap(0, trampoline19, false), { _jcoMaySuspend: false }),
-        "[method]request-options.set-first-byte-timeout": Object.assign(_guardTrap(0, trampoline20, false), { _jcoMaySuspend: false }),
-        "[resource-drop]fields": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline5), true), { _jcoMaySuspend: false }),
-        "[resource-drop]future-incoming-response": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline9), true), { _jcoMaySuspend: false }),
-        "[resource-drop]future-trailers": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline7), true), { _jcoMaySuspend: false }),
-        "[resource-drop]incoming-body": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
-        "[resource-drop]incoming-response": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline12), true), { _jcoMaySuspend: false }),
-        "[resource-drop]outgoing-body": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline6), true), { _jcoMaySuspend: false }),
-        "[resource-drop]outgoing-request": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline17), true), { _jcoMaySuspend: false }),
-        "[resource-drop]request-options": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline22), true), { _jcoMaySuspend: false }),
-        "[static]incoming-body.finish": Object.assign(_guardTrap(0, trampoline2, false), { _jcoMaySuspend: false }),
-        "[static]outgoing-body.finish": Object.assign(exports0["15"], { _jcoMaySuspend: false }),
+      ["wasi:http/types@0.2.12"]: {
+        __proto__: null,
+        ["[constructor]fields"]: Object.assign(_guardTrap(0, trampoline25, false), { _jcoMaySuspend: false }),
+        ["[constructor]outgoing-request"]: Object.assign(_guardTrap(0, trampoline8, false), { _jcoMaySuspend: false }),
+        ["[constructor]request-options"]: Object.assign(_guardTrap(0, trampoline11, false), { _jcoMaySuspend: false }),
+        ["[method]fields.append"]: Object.assign(exports0["22"], { _jcoMaySuspend: false }),
+        ["[method]fields.entries"]: Object.assign(exports0["23"], { _jcoMaySuspend: false }),
+        ["[method]future-incoming-response.get"]: Object.assign(exports0["18"], { _jcoMaySuspend: false }),
+        ["[method]future-incoming-response.subscribe"]: Object.assign(_guardTrap(0, trampoline18, false), { _jcoMaySuspend: false }),
+        ["[method]future-trailers.get"]: Object.assign(exports0["20"], { _jcoMaySuspend: false }),
+        ["[method]future-trailers.subscribe"]: Object.assign(_guardTrap(0, trampoline17, false), { _jcoMaySuspend: false }),
+        ["[method]incoming-body.stream"]: Object.assign(exports0["17"], { _jcoMaySuspend: false }),
+        ["[method]incoming-response.consume"]: Object.assign(exports0["19"], { _jcoMaySuspend: false }),
+        ["[method]incoming-response.headers"]: Object.assign(_guardTrap(0, trampoline20, false), { _jcoMaySuspend: false }),
+        ["[method]incoming-response.status"]: Object.assign(_guardTrap(0, trampoline21, false), { _jcoMaySuspend: false }),
+        ["[method]outgoing-body.write"]: Object.assign(exports0["16"], { _jcoMaySuspend: false }),
+        ["[method]outgoing-request.body"]: Object.assign(exports0["15"], { _jcoMaySuspend: false }),
+        ["[method]outgoing-request.set-authority"]: Object.assign(exports0["13"], { _jcoMaySuspend: false }),
+        ["[method]outgoing-request.set-method"]: Object.assign(exports0["11"], { _jcoMaySuspend: false }),
+        ["[method]outgoing-request.set-path-with-query"]: Object.assign(exports0["14"], { _jcoMaySuspend: false }),
+        ["[method]outgoing-request.set-scheme"]: Object.assign(exports0["12"], { _jcoMaySuspend: false }),
+        ["[method]request-options.set-between-bytes-timeout"]: Object.assign(_guardTrap(0, trampoline14, false), { _jcoMaySuspend: false }),
+        ["[method]request-options.set-connect-timeout"]: Object.assign(_guardTrap(0, trampoline12, false), { _jcoMaySuspend: false }),
+        ["[method]request-options.set-first-byte-timeout"]: Object.assign(_guardTrap(0, trampoline13, false), { _jcoMaySuspend: false }),
+        ["[resource-drop]fields"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline9), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]future-incoming-response"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline19), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]future-trailers"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline4), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]incoming-body"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline2), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]incoming-response"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline22), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]outgoing-body"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline3), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]outgoing-request"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline10), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]request-options"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline15), true), { _jcoMaySuspend: false }),
+        ["[static]incoming-body.finish"]: Object.assign(_guardTrap(0, trampoline16, false), { _jcoMaySuspend: false }),
+        ["[static]outgoing-body.finish"]: Object.assign(exports0["21"], { _jcoMaySuspend: false }),
       },
-      "wasi:io/error@0.2.12": {
-        "[method]error.to-debug-string": Object.assign(exports0["23"], { _jcoMaySuspend: false }),
-        "[resource-drop]error": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
+      ["wasi:io/error@0.2.12"]: {
+        __proto__: null,
+        ["[method]error.to-debug-string"]: Object.assign(exports0["10"], { _jcoMaySuspend: false }),
+        ["[resource-drop]error"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline1), true), { _jcoMaySuspend: false }),
       },
-      "wasi:io/poll@0.2.12": {
-        "[method]pollable.block": trampoline33,
-        "[method]pollable.ready": Object.assign(_guardTrap(0, trampoline25, false), { _jcoMaySuspend: false }),
-        "[resource-drop]pollable": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline24), true), { _jcoMaySuspend: false }),
-        poll: Object.assign(exports0["25"], { _jcoMaySuspend: false }),
+      ["wasi:io/poll@0.2.12"]: {
+        __proto__: null,
+        ["[method]pollable.block"]: trampoline33,
+        ["[method]pollable.ready"]: Object.assign(_guardTrap(0, trampoline27, false), { _jcoMaySuspend: false }),
+        ["[resource-drop]pollable"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline26), true), { _jcoMaySuspend: false }),
+        ["poll"]: Object.assign(exports0["25"], { _jcoMaySuspend: false }),
       },
-      "wasi:io/streams@0.2.12": {
-        "[method]input-stream.read": Object.assign(exports0["21"], { _jcoMaySuspend: false }),
-        "[method]input-stream.subscribe": Object.assign(_guardTrap(0, trampoline26, false), { _jcoMaySuspend: false }),
-        "[method]output-stream.blocking-flush": Object.assign(exports0["22"], { _jcoMaySuspend: false }),
-        "[method]output-stream.check-write": Object.assign(exports0["19"], { _jcoMaySuspend: false }),
-        "[method]output-stream.splice": Object.assign(exports0["18"], { _jcoMaySuspend: false }),
-        "[method]output-stream.subscribe": Object.assign(_guardTrap(0, trampoline23, false), { _jcoMaySuspend: false }),
-        "[method]output-stream.write": Object.assign(exports0["20"], { _jcoMaySuspend: false }),
-        "[resource-drop]input-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline13), true), { _jcoMaySuspend: false }),
-        "[resource-drop]output-stream": Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline0), true), { _jcoMaySuspend: false }),
+      ["wasi:io/streams@0.2.12"]: {
+        __proto__: null,
+        ["[method]input-stream.read"]: Object.assign(exports0["8"], { _jcoMaySuspend: false }),
+        ["[method]input-stream.subscribe"]: Object.assign(_guardTrap(0, trampoline24, false), { _jcoMaySuspend: false }),
+        ["[method]output-stream.blocking-flush"]: Object.assign(exports0["9"], { _jcoMaySuspend: false }),
+        ["[method]output-stream.check-write"]: Object.assign(exports0["5"], { _jcoMaySuspend: false }),
+        ["[method]output-stream.splice"]: Object.assign(exports0["7"], { _jcoMaySuspend: false }),
+        ["[method]output-stream.subscribe"]: Object.assign(_guardTrap(0, trampoline23, false), { _jcoMaySuspend: false }),
+        ["[method]output-stream.write"]: Object.assign(exports0["6"], { _jcoMaySuspend: false }),
+        ["[resource-drop]input-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline0), true), { _jcoMaySuspend: false }),
+        ["[resource-drop]output-stream"]: Object.assign(_guardTrap(0, _guardMayLeave(0, trampoline5), true), { _jcoMaySuspend: false }),
       },
-      "wasi:random/insecure-seed@0.2.12": {
-        "insecure-seed": Object.assign(exports0["4"], { _jcoMaySuspend: false }),
+      ["wasi:random/insecure-seed@0.2.12"]: {
+        __proto__: null,
+        ["insecure-seed"]: Object.assign(exports0["4"], { _jcoMaySuspend: false }),
       },
     }));
     memory0 = exports1.memory;
-    realloc0 = (oldPtr, oldSize, align, newSize) => exports1.cabi_realloc(oldPtr, oldSize, align, newSize) >>> 0;
+    realloc0 = guardCannotLeave(0, (oldPtr, oldSize, align, newSize) => exports1.cabi_realloc(oldPtr, oldSize, align, newSize) >>> 0, true);
     
     try {
-      const realloc0Promising = WebAssembly.promising(exports1.cabi_realloc);
+      const realloc0Promising = guardCannotLeave(0, WebAssembly.promising(exports1.cabi_realloc), true);
       realloc0Async = async (oldPtr, oldSize, align, newSize) => (await realloc0Promising(oldPtr, oldSize, align, newSize)) >>> 0;
     } catch(err) {
       realloc0Async = realloc0;
     }
     
     ({ exports: exports2 } = yield instantiateCore(yield module2, (_setGlobalCurrentThreadMeta({ componentIdx: 0, taskID: _initTaskID0, threadID: _initThreadID0 }), {
-      actual: {
-        "0": Object.assign(_guardTrap(0, trampoline37, false), { _jcoMaySuspend: false }),
-        "1": Object.assign(_guardTrap(0, trampoline38, false), { _jcoMaySuspend: false }),
-        "10": Object.assign(_guardTrap(0, trampoline47, false), { _jcoMaySuspend: false }),
-        "11": Object.assign(_guardTrap(0, trampoline48, false), { _jcoMaySuspend: false }),
-        "12": Object.assign(_guardTrap(0, trampoline49, false), { _jcoMaySuspend: false }),
-        "13": Object.assign(_guardTrap(0, trampoline50, false), { _jcoMaySuspend: false }),
-        "14": Object.assign(_guardTrap(0, trampoline51, false), { _jcoMaySuspend: false }),
-        "15": Object.assign(_guardTrap(0, trampoline52, false), { _jcoMaySuspend: false }),
-        "16": Object.assign(_guardTrap(0, trampoline53, false), { _jcoMaySuspend: false }),
-        "17": Object.assign(_guardTrap(0, trampoline54, false), { _jcoMaySuspend: false }),
-        "18": Object.assign(_guardTrap(0, trampoline55, false), { _jcoMaySuspend: false }),
-        "19": Object.assign(_guardTrap(0, trampoline56, false), { _jcoMaySuspend: false }),
-        "2": trampoline39,
-        "20": Object.assign(_guardTrap(0, trampoline57, false), { _jcoMaySuspend: false }),
-        "21": Object.assign(_guardTrap(0, trampoline58, false), { _jcoMaySuspend: false }),
-        "22": trampoline59,
-        "23": Object.assign(_guardTrap(0, trampoline60, false), { _jcoMaySuspend: false }),
-        "24": Object.assign(_guardTrap(0, trampoline61, false), { _jcoMaySuspend: false }),
-        "25": trampoline62,
-        "26": Object.assign(_guardTrap(0, trampoline63, false), { _jcoMaySuspend: false }),
-        "27": Object.assign(_guardTrap(0, trampoline64, false), { _jcoMaySuspend: false }),
-        "28": trampoline65,
-        "29": Object.assign(_guardTrap(0, trampoline66, false), { _jcoMaySuspend: false }),
-        "3": trampoline40,
-        "30": trampoline67,
-        "31": trampoline68,
-        "32": Object.assign(_guardTrap(0, trampoline69, false), { _jcoMaySuspend: false }),
-        "33": Object.assign(_guardTrap(0, trampoline70, false), { _jcoMaySuspend: false }),
-        "34": Object.assign(_guardTrap(0, trampoline71, false), { _jcoMaySuspend: false }),
-        "35": Object.assign(_guardTrap(0, trampoline72, false), { _jcoMaySuspend: false }),
-        "36": Object.assign(_guardTrap(0, trampoline73, false), { _jcoMaySuspend: false }),
-        "37": Object.assign(_guardTrap(0, trampoline74, false), { _jcoMaySuspend: false }),
-        "4": Object.assign(_guardTrap(0, trampoline41, false), { _jcoMaySuspend: false }),
-        "5": Object.assign(_guardTrap(0, trampoline42, false), { _jcoMaySuspend: false }),
-        "6": Object.assign(_guardTrap(0, trampoline43, false), { _jcoMaySuspend: false }),
-        "7": Object.assign(_guardTrap(0, trampoline44, false), { _jcoMaySuspend: false }),
-        "8": Object.assign(_guardTrap(0, trampoline45, false), { _jcoMaySuspend: false }),
-        "9": Object.assign(_guardTrap(0, trampoline46, false), { _jcoMaySuspend: false }),
+      __proto__: null,
+      ["actual"]: {
+        __proto__: null,
+        ["0"]: trampoline37,
+        ["1"]: trampoline38,
+        ["10"]: Object.assign(_guardTrap(0, trampoline47, false), { _jcoMaySuspend: false }),
+        ["11"]: Object.assign(_guardTrap(0, trampoline48, false), { _jcoMaySuspend: false }),
+        ["12"]: Object.assign(_guardTrap(0, trampoline49, false), { _jcoMaySuspend: false }),
+        ["13"]: Object.assign(_guardTrap(0, trampoline50, false), { _jcoMaySuspend: false }),
+        ["14"]: Object.assign(_guardTrap(0, trampoline51, false), { _jcoMaySuspend: false }),
+        ["15"]: Object.assign(_guardTrap(0, trampoline52, false), { _jcoMaySuspend: false }),
+        ["16"]: Object.assign(_guardTrap(0, trampoline53, false), { _jcoMaySuspend: false }),
+        ["17"]: Object.assign(_guardTrap(0, trampoline54, false), { _jcoMaySuspend: false }),
+        ["18"]: Object.assign(_guardTrap(0, trampoline55, false), { _jcoMaySuspend: false }),
+        ["19"]: Object.assign(_guardTrap(0, trampoline56, false), { _jcoMaySuspend: false }),
+        ["2"]: Object.assign(_guardTrap(0, trampoline39, false), { _jcoMaySuspend: false }),
+        ["20"]: Object.assign(_guardTrap(0, trampoline57, false), { _jcoMaySuspend: false }),
+        ["21"]: Object.assign(_guardTrap(0, trampoline58, false), { _jcoMaySuspend: false }),
+        ["22"]: Object.assign(_guardTrap(0, trampoline59, false), { _jcoMaySuspend: false }),
+        ["23"]: Object.assign(_guardTrap(0, trampoline60, false), { _jcoMaySuspend: false }),
+        ["24"]: Object.assign(_guardTrap(0, trampoline61, false), { _jcoMaySuspend: false }),
+        ["25"]: trampoline62,
+        ["26"]: Object.assign(_guardTrap(0, trampoline63, false), { _jcoMaySuspend: false }),
+        ["27"]: Object.assign(_guardTrap(0, trampoline64, false), { _jcoMaySuspend: false }),
+        ["28"]: trampoline65,
+        ["29"]: Object.assign(_guardTrap(0, trampoline66, false), { _jcoMaySuspend: false }),
+        ["3"]: Object.assign(_guardTrap(0, trampoline40, false), { _jcoMaySuspend: false }),
+        ["30"]: trampoline67,
+        ["31"]: trampoline68,
+        ["32"]: Object.assign(_guardTrap(0, trampoline69, false), { _jcoMaySuspend: false }),
+        ["33"]: Object.assign(_guardTrap(0, trampoline70, false), { _jcoMaySuspend: false }),
+        ["34"]: Object.assign(_guardTrap(0, trampoline71, false), { _jcoMaySuspend: false }),
+        ["35"]: Object.assign(_guardTrap(0, trampoline72, false), { _jcoMaySuspend: false }),
+        ["36"]: Object.assign(_guardTrap(0, trampoline73, false), { _jcoMaySuspend: false }),
+        ["37"]: Object.assign(_guardTrap(0, trampoline74, false), { _jcoMaySuspend: false }),
+        ["4"]: Object.assign(_guardTrap(0, trampoline41, false), { _jcoMaySuspend: false }),
+        ["5"]: Object.assign(_guardTrap(0, trampoline42, false), { _jcoMaySuspend: false }),
+        ["6"]: Object.assign(_guardTrap(0, trampoline43, false), { _jcoMaySuspend: false }),
+        ["7"]: Object.assign(_guardTrap(0, trampoline44, false), { _jcoMaySuspend: false }),
+        ["8"]: Object.assign(_guardTrap(0, trampoline45, false), { _jcoMaySuspend: false }),
+        ["9"]: trampoline46,
       },
-      main: {
-        _initialize: Object.assign(exports1._initialize, { _jcoMaySuspend: false }),
+      ["main"]: {
+        __proto__: null,
+        ["_initialize"]: Object.assign(exports1._initialize, { _jcoMaySuspend: false }),
       },
-      shim: {
-        $imports: exports0.$imports,
+      ["shim"]: {
+        __proto__: null,
+        ["$imports"]: exports0.$imports,
       },
     })));
   } finally {
@@ -21839,11 +21224,10 @@ function runNext(value) {
       ({ value, done } = gen.next(value));
     } while (!(value instanceof Promise) && !done);
     if (done) {
-      if (resolve) return resolve(value);
-      else return value;
+      return resolve ? resolve(value) : value;
     }
     if (!promise) promise = new Promise((_resolve, _reject) => (resolve = _resolve, reject= _reject));
-    value.then(nextVal => done ? resolve() : runNext(nextVal), e => reject(normalizeInstantiationError(e)));
+    value.then(runNext, e => reject(normalizeInstantiationError(e)));
   }
   catch (e) {
     e = normalizeInstantiationError(e);

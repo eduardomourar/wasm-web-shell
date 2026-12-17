@@ -43,3 +43,40 @@ mod list_clusters {
         assert_eq!(val["clusters"].as_array().unwrap().len(), 0);
     }
 }
+
+mod describe_cluster {
+    use super::*;
+    use crate::eks::describe_cluster::{DescribeCluster, describe_cluster};
+
+    #[test]
+    fn args_default() {
+        let args = DescribeCluster {
+            name: "my-cluster".to_string(),
+        };
+        assert_eq!(args.name, "my-cluster");
+    }
+
+    #[async_test]
+    async fn describe_success() {
+        let json_resp = r#"{"cluster":{"name":"my-cluster","status":"ACTIVE"}}"#;
+        let config = TestConfigBuilder::new()
+            .replay_event(replay_event_with_protocol(
+                200,
+                json_resp,
+                SmithyProtocol::RestJson1,
+            ))
+            .build()
+            .await;
+        let client = aws_sdk_eks::Client::new(&config);
+        let result = describe_cluster(
+            &client,
+            DescribeCluster {
+                name: "my-cluster".to_string(),
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert!(val["cluster"].as_str().unwrap().contains("my-cluster"));
+    }
+}

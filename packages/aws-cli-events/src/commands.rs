@@ -1,11 +1,13 @@
+use crate::events::describe_rule::{DescribeRule, describe_rule};
 use crate::events::list_rules::{ListRules, list_rules};
 use anyhow::{Error, Result};
-use aws_cli_common::BaseOpts;
 use clap::{Parser, Subcommand};
+use common_aws_cli::BaseOpts;
 
 #[derive(Debug, Clone, Subcommand)]
 enum EventsCommands {
     ListRules(ListRules),
+    DescribeRule(DescribeRule),
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -42,7 +44,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     match Cli::try_parse() {
         Ok(options) => {
             let base_opts = options.base_opts;
-            aws_cli_common::logger::set_level(base_opts.verbose)?;
+            common_aws_cli::logger::set_level(base_opts.verbose)?;
             match options.command.clone() {
                 Commands::Events { command } => match command {
                     EventsCommands::ListRules(cfg) => run_json_command!(
@@ -51,6 +53,13 @@ pub(crate) async fn run() -> Result<(), Error> {
                         aws_sdk_eventbridge::Client,
                         cfg,
                         list_rules
+                    ),
+                    EventsCommands::DescribeRule(cfg) => run_json_command!(
+                        "events",
+                        base_opts,
+                        aws_sdk_eventbridge::Client,
+                        cfg,
+                        describe_rule
                     ),
                 },
             };
