@@ -365,7 +365,10 @@ jobs:
         # Artifacts do not keep file permissions.
         run: chmod +x target/debug/wasi-engine
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
       - name: Start AWS emulator
+        id: emulator
         # Sets AWS_ENDPOINT_URL, AWS_CA_BUNDLE, AWS_SHARED_CREDENTIALS_FILE and the region
         # for the following steps.
         uses: TerraConstructs/run-aws-emulator@main
@@ -394,6 +397,11 @@ jobs:
           else
             cargo test -p integration-tests-aws-cli -- --skip emulator_list_commands
           fi
+      - name: Show AWS emulator logs
+        if: failure()
+        env:
+          EMULATOR_CONTAINER: ${{ steps.emulator.outputs.container }}
+        run: docker logs "$EMULATOR_CONTAINER"
 
   # One shard per matrix leg, mirroring `build` above. Each aws-cli-* crate's unit tests
   # use tokio's real (non-wasm) runtime via #[tokio::test], so together they compile the
